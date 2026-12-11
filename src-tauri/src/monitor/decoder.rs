@@ -1,6 +1,7 @@
 use super::types::RgbFrame;
 use image::GrayImage;
 use image::imageops::{FilterType, resize};
+use imageproc::filter::gaussian_blur_f32;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -37,6 +38,23 @@ pub struct RoiDecoder {
     /// 开发调试：识别成功的 ROI 灰度图保存目录；None = 不保存。
     debug_dir: Option<PathBuf>,
     debug_seq: u64,
+    /// 逐 Track 的多帧平均状态：条码静止（ROI 逐帧不变）时累积灰度，
+    /// 压掉热敏打印抖动与读出噪声；解码成功即清除。
+    avg_states: HashMap<u64, AvgState>,
+}
+
+/// 多帧平均累积窗口：集满 AVG_FRAMES 帧后产出一张平均图并重开窗口。
+const AVG_FRAMES: u32 = 6;
+/// 平均状态表上限：Track 频繁重建时防止无限增长（超出直接清空重建）。
+const AVG_STATE_CAP: usize = 32;
+
+struct AvgState {
+    /// 累积所依据的 ROI（像素坐标）；变了说明码在动或 ROI 在收紧，重开窗口。
+    roi: (u32, u32, u32, u32),
+    acc: Vec<u32>,
+    count: u32,
+    /// 本窗口内已处理的失败帧数，用于失败调试图节流（第 1 帧必存，之后每 10 帧）。
+    fails: u32,
 }
 
 /// 调试图像保存目录：环境变量 WORKSTATION_DEBUG_DIR 指定路径（置空则强制关闭）；
@@ -130,6 +148,7 @@ impl RoiDecoder {
             scanner: Scanner::with_config(config),
             debug_dir: debug_dir_from_env(),
             debug_seq: 0,
+            avg_states: HashMap::new(),
         }
     }
 
@@ -140,13 +159,15 @@ impl RoiDecoder {
             // 测试不落盘。
             debug_dir: None,
             debug_seq: 0,
+            avg_states: HashMap::new(),
         }
     }
 
     /// 解码指定 ROI（像素坐标，已夹取到帧内）。
     /// 直接从带 stride 的 RGB slice 生成 ROI 灰度图，只分配 ROI 大小；
     /// 1× 失败且非糊帧时按宽度自适应横向放大重试（一维码只需要横向分辨率）。
-    /// 失败帧（糊帧/未识别）同样落盘调试图，便于排查解码失败原因。
+    /// 单帧全败且条码静止（ROI 逐帧不变）时，累积 AVG_FRAMES 帧做平均降噪再试：
+    /// 热敏打印抖动和读出噪声是逐帧随机的，平均能把有效信噪比提升 √N 倍。
     pub fn decode_roi(
         &mut self,
         frame: &RgbFrame,
@@ -154,14 +175,80 @@ impl RoiDecoder {
         track_id: u64,
     ) -> Result<DecodedBarcode, String> {
         let (x, y, width, height) = roi;
+        let origin = [x as f32, y as f32];
         let gray = gray_roi(frame, x, y, width, height);
-        match self.try_decode(&gray, width, height, [x as f32, y as f32]) {
-            Ok(decoded) => Ok(decoded),
+        match self.try_decode(&gray, width, height, origin) {
+            Ok(decoded) => {
+                self.avg_states.remove(&track_id);
+                Ok(decoded)
+            }
             Err(failure) => {
-                self.save_debug_failure(track_id, failure.tag, &gray, width, height);
+                let (save_due, averaged) = self.accumulate(track_id, roi, &gray);
+                if let Some(avg) = averaged {
+                    // 平均后再轻糊一层：压掉残余斑点（尤其静区），否则残余噪声会被当成假条。
+                    let attempt = GrayImage::from_raw(width, height, avg)
+                        .map(|image| gaussian_blur_f32(&image, 0.6));
+                    if let Some(attempt) = attempt {
+                        if let Ok(decoded) = self.try_decode(attempt.as_raw(), width, height, origin) {
+                            self.avg_states.remove(&track_id);
+                            return Ok(decoded);
+                        }
+                        // 平均帧也失败：每个窗口存一张，便于排查"平均后还差多少"。
+                        self.save_debug_failure(track_id, "avg", attempt.as_raw(), width, height);
+                    }
+                }
+                // 原始失败帧节流落盘：第 1 帧必存，之后每 10 帧一张
+                //（Track 不再因失败被删，不节流会刷爆磁盘）。
+                if save_due {
+                    self.save_debug_failure(track_id, failure.tag, &gray, width, height);
+                }
                 Err(failure.message)
             }
         }
+    }
+
+    /// 累积一帧到该 Track 的平均窗口；返回（是否该存原始失败图， 窗口满时的平均图）。
+    /// ROI 与窗口记录不一致（码在动/ROI 收紧中）时重开窗口。
+    fn accumulate(
+        &mut self,
+        track_id: u64,
+        roi: (u32, u32, u32, u32),
+        gray: &[u8],
+    ) -> (bool, Option<Vec<u8>>) {
+        if self.avg_states.len() > AVG_STATE_CAP {
+            self.avg_states.clear();
+        }
+        let state = self.avg_states.entry(track_id).or_insert_with(|| AvgState {
+            roi,
+            acc: vec![0; gray.len()],
+            count: 0,
+            fails: 0,
+        });
+        if state.roi != roi || state.acc.len() != gray.len() {
+            state.roi = roi;
+            state.acc = vec![0; gray.len()];
+            state.count = 0;
+            state.fails = 0;
+        }
+        state.fails += 1;
+        let save_due = state.fails == 1 || state.fails % 10 == 0;
+        for (acc, &value) in state.acc.iter_mut().zip(gray) {
+            *acc += value as u32;
+        }
+        state.count += 1;
+        let averaged = if state.count >= AVG_FRAMES {
+            let avg: Vec<u8> = state
+                .acc
+                .iter()
+                .map(|&sum| (sum / state.count as u32) as u8)
+                .collect();
+            state.count = 0;
+            state.acc.fill(0);
+            Some(avg)
+        } else {
+            None
+        };
+        (save_due, averaged)
     }
 
     fn try_decode(
@@ -508,6 +595,74 @@ mod tests {
     }
 
     #[test]
+    fn accumulate_averages_stable_roi_and_throttles_failure_saves() {
+        let mut decoder = RoiDecoder::for_test();
+        let roi = (0, 0, 4, 2);
+        let gray = vec![10u8; 8];
+        // 窗口内前 5 帧：只有第 1 帧该存图，无平均图产出。
+        for i in 1..AVG_FRAMES {
+            let (save_due, avg) = decoder.accumulate(1, roi, &gray);
+            assert!(avg.is_none());
+            assert_eq!(save_due, i == 1, "fails={i}");
+        }
+        // 第 6 帧：窗口满，产出平均图。
+        let (save_due, avg) = decoder.accumulate(1, roi, &gray);
+        assert!(!save_due);
+        assert_eq!(avg, Some(vec![10u8; 8]));
+        // ROI 变了（码在动）→ 重开窗口：视为第 1 帧，必存图、无平均图。
+        let moved = (1, 0, 4, 2);
+        let (save_due, avg) = decoder.accumulate(1, moved, &gray);
+        assert!(save_due);
+        assert!(avg.is_none());
+        // 失败节流：第 10 帧再次落盘。
+        for _ in 2..10 {
+            decoder.accumulate(1, moved, &gray);
+        }
+        let (save_due, _) = decoder.accumulate(1, moved, &gray);
+        assert!(save_due);
+    }
+
+    /// 端到端：同一位置的条码叠加逐帧独立噪声，单帧解码失败，
+    /// 6 帧平均后噪声被压掉，恢复可读。
+    #[test]
+    fn stationary_noise_recovers_via_frame_averaging() {
+        let base = i25_image("12345670", 2, 64);
+        let (width, height) = base.dimensions();
+        let mut rng = 0x1234_5678u32;
+        const AMP: i32 = 120;
+        let mut noisy_frame = || {
+            let mut img = base.clone();
+            for pixel in img.pixels_mut() {
+                for channel in pixel.0.iter_mut() {
+                    // LCG 伪随机，确定可复现；每帧噪声独立（rng 持续推进）。
+                    rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let noise = (rng >> 24) as i32 % (2 * AMP) - AMP;
+                    *channel = (*channel as i32 + noise).clamp(0, 255) as u8;
+                }
+            }
+            frame_from_rgb(img)
+        };
+        let mut decoder = RoiDecoder::for_test();
+        let roi = (0, 0, width, height);
+        // 首帧：噪声下单帧应失败（否则噪声不够，测试前提不成立）。
+        let first = noisy_frame();
+        assert!(
+            decoder.decode_roi(&first, roi, 1).is_err(),
+            "noise too weak: single frame decoded, test premise broken"
+        );
+        // 持续送同一位置的加噪帧：平均窗口集满后应恢复解码。
+        let mut recovered = None;
+        for _ in 0..(AVG_FRAMES * 2) {
+            let frame = noisy_frame();
+            if let Ok(decoded) = decoder.decode_roi(&frame, roi, 1) {
+                recovered = Some(decoded.text);
+                break;
+            }
+        }
+        assert_eq!(recovered.as_deref(), Some("12345670"));
+    }
+
+    #[test]
     fn failed_decode_saves_debug_image_when_enabled() {
         let dir = std::env::temp_dir().join(format!("ws-debug-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -611,415 +766,5 @@ mod tests {
         // 相同文本在另一个 Track 上不算重复，避免两个相同码互相压制。
         assert!(!deduplicator.is_duplicate(2, &decoded, start + Duration::from_millis(20)));
         assert!(!deduplicator.is_duplicate(1, &decoded, start + Duration::from_secs(2)));
-    }
-}
-
-#[cfg(test)]
-mod scratch2 {
-    use super::{RoiDecoder, gray_roi};
-    use crate::monitor::types::RgbFrame;
-    use image::ImageReader;
-    use image::imageops::{FilterType, resize};
-    use imageproc::geometric_transformations::{Border, Interpolation, rotate_about_center_no_crop};
-
-    #[test]
-    fn diagnose_1080p_frame() {
-        let dir = std::path::Path::new("target/debug-decodes");
-        let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().collect();
-        files.sort_by_key(|e| e.file_name());
-        let path = files.last().unwrap().path();
-        let image = ImageReader::open(&path).unwrap().decode().unwrap().to_luma8();
-        let (w, h) = image.dimensions();
-        eprintln!("loaded {:?} {}x{}", path.file_name().unwrap(), w, h);
-        for deg10 in (-450..=450).step_by(25) {
-            let deg = deg10 as f32 / 10.0;
-            let rotated = if deg == 0.0 {
-                image.clone()
-            } else {
-                rotate_about_center_no_crop(
-                    &image,
-                    deg.to_radians(),
-                    Interpolation::Bilinear,
-                    Border::Constant(image::Luma([255])),
-                )
-            };
-            let (rw, rh) = rotated.dimensions();
-            let mut result = RoiDecoder::for_test().scan_gray(rotated.as_raw(), rw, rh);
-            if result.is_none() {
-                let up = resize(&rotated, rw * 2, rh * 2, FilterType::CatmullRom);
-                result = RoiDecoder::for_test().scan_gray(up.as_raw(), rw * 2, rh * 2);
-            }
-            if let Some(d) = result {
-                eprintln!("deg {deg}: OK text={} format={}", d.text, d.format);
-            }
-        }
-        eprintln!("done");
-    }
-}
-
-#[cfg(test)]
-mod scratch3 {
-    use image::ImageReader;
-    use image::imageops::{FilterType, resize};
-
-    #[test]
-    fn zoom_bar_region() {
-        let image = ImageReader::open("target/debug-decodes/00043_t1_FAIL-nodecode.png")
-            .unwrap().decode().unwrap().to_luma8();
-        let (w, h) = image.dimensions();
-        // 中央条区裁一块放大看采样质量
-        let crop = image::imageops::crop_imm(&image, w / 4, h / 4, w / 2, h / 2).to_image();
-        let zoomed = resize(&crop, w, h, FilterType::Nearest);
-        zoomed.save("target/debug-decodes/_zoom.png").unwrap();
-        // 沿主方向取几行剖面，数暗段宽度分布
-        for row_frac in [0.35f32, 0.5, 0.65] {
-            let y = (h as f32 * row_frac) as usize;
-            let row: Vec<u8> = (0..w as usize).map(|x| image.get_pixel(x as u32, y as u32)[0]).collect();
-            let mean: u32 = row.iter().map(|&v| v as u32).sum::<u32>() / w;
-            let threshold = mean as u8;
-            let mut runs = Vec::new();
-            let mut last = row[0] < threshold;
-            let mut len = 1usize;
-            for &v in &row[1..] {
-                let dark = v < threshold;
-                if dark == last { len += 1; } else { runs.push((last, len)); last = dark; len = 1; }
-            }
-            runs.push((last, len));
-            let dark_runs: Vec<usize> = runs.iter().filter(|(d, _)| *d).map(|(_, l)| *l).collect();
-            eprintln!("row {row_frac}: dark run widths = {dark_runs:?}");
-        }
-    }
-}
-
-#[cfg(test)]
-mod scratch4 {
-    use super::RoiDecoder;
-    use image::{GrayImage, ImageReader, Luma};
-    use image::imageops::{FilterType, resize};
-    use imageproc::contrast::{ThresholdType, equalize_histogram, otsu_level, threshold};
-    use imageproc::filter::sharpen_gaussian;
-    use imageproc::geometric_transformations::{Border, Interpolation, rotate_about_center_no_crop};
-
-    #[test]
-    fn combo_bruteforce() {
-        let image = ImageReader::open("target/debug-decodes/00043_t1_FAIL-nodecode.png")
-            .unwrap().decode().unwrap().to_luma8();
-        let eq = equalize_histogram(&image);
-        let level = otsu_level(&image);
-        let bin: GrayImage = threshold(&image, level, ThresholdType::Binary);
-        let sharp = sharpen_gaussian(&image, 1.0, 1.5);
-        let variants: Vec<(&str, GrayImage)> = vec![
-            ("raw", image),
-            ("equalized", eq),
-            ("binary", bin),
-            ("sharp", sharp),
-        ];
-        let mut hits = 0;
-        for (name, img) in &variants {
-            for deg10 in (-450..=450).step_by(25) {
-                let deg = deg10 as f32 / 10.0;
-                let rotated = if deg == 0.0 {
-                    img.clone()
-                } else {
-                    rotate_about_center_no_crop(
-                        img,
-                        deg.to_radians(),
-                        Interpolation::Bilinear,
-                        Border::Constant(Luma([255])),
-                    )
-                };
-                let (rw, rh) = rotated.dimensions();
-                for scale in [1u32, 2] {
-                    let (sw, sh) = (rw * scale, rh * scale);
-                    let work = if scale == 1 {
-                        rotated.clone()
-                    } else {
-                        resize(&rotated, sw, sh, FilterType::CatmullRom)
-                    };
-                    if let Some(d) = RoiDecoder::for_test().scan_gray(work.as_raw(), sw, sh) {
-                        eprintln!("HIT {name} deg={deg} scale={scale}: text={} format={}", d.text, d.format);
-                        hits += 1;
-                    }
-                }
-            }
-        }
-        eprintln!("total hits: {hits}");
-    }
-}
-
-#[cfg(test)]
-mod scratch5 {
-    use image::{GrayImage, ImageReader, Luma};
-    use imageproc::geometric_transformations::{Border, Interpolation, rotate_about_center_no_crop};
-
-    /// 沿水平方向的梯度能量（转正程度指标：条越竖直，水平梯度越大）。
-    fn hgrad(img: &GrayImage) -> u64 {
-        let (w, h) = img.dimensions();
-        let mut total = 0u64;
-        for y in 0..h {
-            for x in 0..w - 1 {
-                total += (img.get_pixel(x, y)[0] as i32 - img.get_pixel(x + 1, y)[0] as i32).unsigned_abs() as u64;
-            }
-        }
-        total
-    }
-
-    #[test]
-    fn extract_bar_profile() {
-        let image = ImageReader::open("target/debug-decodes/00043_t1_FAIL-nodecode.png")
-            .unwrap().decode().unwrap().to_luma8();
-        // 1) 细扫角度找最大水平梯度（条完全竖直时最大）
-        let mut best_deg = 0.0f32;
-        let mut best_score = 0u64;
-        let mut best_img = image.clone();
-        for deg10 in -900..=900 {
-            let deg = deg10 as f32 / 10.0;
-            if deg % 5.0 != 0.0 { continue; }
-            let rotated = rotate_about_center_no_crop(&image, deg.to_radians(), Interpolation::Bilinear, Border::Constant(Luma([255])));
-            let score = hgrad(&rotated);
-            if score > best_score { best_score = score; best_deg = deg; best_img = rotated; }
-        }
-        eprintln!("coarse best deg={best_deg} score={best_score}");
-        for deg10 in ((best_deg - 5.0) * 10.0) as i32..=((best_deg + 5.0) * 10.0) as i32 {
-            let deg = deg10 as f32 / 10.0;
-            let rotated = rotate_about_center_no_crop(&image, deg.to_radians(), Interpolation::Bilinear, Border::Constant(Luma([255])));
-            let score = hgrad(&rotated);
-            if score > best_score { best_score = score; best_deg = deg; best_img = rotated; }
-        }
-        eprintln!("fine best deg={best_deg}");
-        let (w, h) = best_img.dimensions();
-        best_img.save("target/debug-decodes/_deskewed.png").unwrap();
-        // 2) 在竖直方向找条带（暗像素最多的行区间），取中位行做剖面
-        let row_darkness: Vec<u64> = (0..h).map(|y| {
-            (0..w).map(|x| 255u64 - best_img.get_pixel(x, y)[0] as u64).sum()
-        }).collect();
-        let mid = (h / 2) as usize;
-        let y = (mid.max(20)..(h as usize).saturating_sub(20).max(mid + 1))
-            .max_by_key(|&y| row_darkness[y]).unwrap_or(mid);
-        eprintln!("profile row y={y} of h={h}");
-        // 3) 多取几行平均降噪，然后二值化出 run 序列
-        let cols: Vec<u32> = (0..w).map(|x| {
-            let mut acc = 0u32;
-            for dy in -2i32..=2 {
-                let yy = (y as i32 + dy).clamp(0, h as i32 - 1) as u32;
-                acc += best_img.get_pixel(x, yy)[0] as u32;
-            }
-            acc / 5
-        }).collect();
-        // 自适应阈值：剖面中位数
-        let mut sorted = cols.clone();
-        sorted.sort();
-        let thr = sorted[sorted.len() / 2];
-        let mut runs: Vec<(bool, u32)> = Vec::new();
-        let mut cur_dark = cols[0] < thr;
-        let mut len = 1u32;
-        for &v in &cols[1..] {
-            let dark = v < thr;
-            if dark == cur_dark { len += 1; } else { runs.push((cur_dark, len)); cur_dark = dark; len = 1; }
-        }
-        runs.push((cur_dark, len));
-        let s: String = runs.iter().map(|(d, l)| format!("{}{} ", if *d { "B" } else { "W" }, l)).collect();
-        eprintln!("runs: {s}");
-    }
-}
-
-#[cfg(test)]
-mod scratch6 {
-    use super::RoiDecoder;
-    use image::ImageReader;
-
-    #[test]
-    fn decode_deskewed() {
-        let img = ImageReader::open("target/debug-decodes/_deskewed.png")
-            .unwrap().decode().unwrap().to_luma8();
-        let (w, h) = img.dimensions();
-        let r = RoiDecoder::for_test().scan_gray(img.as_raw(), w, h);
-        eprintln!("deskewed decode: {r:?}");
-    }
-}
-
-#[cfg(test)]
-mod scratch7 {
-    use super::RoiDecoder;
-    use image::{GrayImage, ImageReader};
-
-    #[test]
-    fn profile_and_crop_decode() {
-        let img = ImageReader::open("target/debug-decodes/_deskewed.png")
-            .unwrap().decode().unwrap().to_luma8();
-        let (w, h) = img.dimensions();
-        eprintln!("deskewed {}x{}", w, h);
-        // 目测条带：y 280..390, x 160..540；按行暗度自动定位条带
-        let dark_per_row: Vec<u64> = (0..h).map(|y| {
-            (150..550u32).map(|x| 255u64 - img.get_pixel(x, y)[0] as u64).sum()
-        }).collect();
-        let mut best_y = 0usize;
-        let mut best_v = 0u64;
-        for y in 200..450usize {
-            let v: u64 = dark_per_row[y.saturating_sub(2)..=(y + 2).min(h as usize - 1)].iter().sum();
-            if v > best_v { best_v = v; best_y = y; }
-        }
-        eprintln!("bar band row ~{best_y}");
-        // 剖面：条带内 5 行平均
-        let cols: Vec<u32> = (0..w).map(|x| {
-            let mut acc = 0u32;
-            for dy in -2i32..=2 {
-                let y = (best_y as i32 + dy).clamp(0, h as i32 - 1) as u32;
-                acc += img.get_pixel(x, y)[0] as u32;
-            }
-            acc / 5
-        }).collect();
-        let mut sorted = cols.clone();
-        sorted.sort();
-        let thr = (sorted[sorted.len() / 3]) as i32; // 条码区偏白，取 1/3 分位
-        let mut runs: Vec<(bool, u32)> = Vec::new();
-        let mut cur = cols[0] < thr as u32;
-        let mut len = 1u32;
-        for &v in &cols[1..] {
-            let d = v < thr as u32;
-            if d == cur { len += 1; } else { runs.push((cur, len)); cur = d; len = 1; }
-        }
-        runs.push((cur, len));
-        let s: String = runs.iter().map(|(d, l)| format!("{}{}", if *d { "B" } else { "W" }, l)).collect::<Vec<_>>().join(" ");
-        eprintln!("runs: {s}");
-        // 裁条带（含上下静区）后解码
-        let crop = image::imageops::crop_imm(&img, 120, 250, 460, 160).to_image();
-        crop.save("target/debug-decodes/_band.png").unwrap();
-        let (cw, ch) = crop.dimensions();
-        let r = RoiDecoder::for_test().scan_gray(crop.as_raw(), cw, ch);
-        eprintln!("band decode: {:?}", r.map(|d| (d.text, d.format)));
-        let _: GrayImage = img;
-    }
-}
-
-#[cfg(test)]
-mod scratch8 {
-    use super::RoiDecoder;
-    use image::{GrayImage, ImageReader};
-    use image::imageops::{FilterType, resize};
-    use imageproc::contrast::{ThresholdType, otsu_level, threshold};
-    use imageproc::filter::sharpen_gaussian;
-
-    #[test]
-    fn band_analysis() {
-        let band = ImageReader::open("target/debug-decodes/_band.png")
-            .unwrap().decode().unwrap().to_luma8();
-        let (w, h) = band.dimensions();
-        eprintln!("band {}x{}", w, h);
-        // 多行剖面，找量化质量最好的一行
-        for y in (50..120u32).step_by(5) {
-            let cols: Vec<u32> = (0..w).map(|x| band.get_pixel(x, y)[0] as u32).collect();
-            let mut sorted = cols.clone();
-            sorted.sort();
-            let lo = sorted[sorted.len() / 4] as i32;
-            let hi = sorted[sorted.len() * 3 / 4] as i32;
-            let thr = ((lo + hi) / 2) as u32;
-            let mut runs: Vec<(bool, u32)> = Vec::new();
-            let mut cur = cols[0] < thr;
-            let mut len = 1u32;
-            for &v in &cols[1..] {
-                let d = v < thr;
-                if d == cur { len += 1; } else { runs.push((cur, len)); cur = d; len = 1; }
-            }
-            runs.push((cur, len));
-            // 只保留条码段（连续小 run 的最长区间）
-            let s: String = runs.iter().map(|(d, l)| format!("{}{}", if *d { "B" } else { "W" }, l)).collect::<Vec<_>>().join(" ");
-            eprintln!("y={y}: {s}");
-        }
-        // 解码尝试：原带 / 锐化 / 二值化，各配 1x/2x/3x
-        let level = otsu_level(&band);
-        let variants: Vec<(&str, GrayImage)> = vec![
-            ("raw", band.clone()),
-            ("sharp", sharpen_gaussian(&band, 1.0, 2.0)),
-            ("sharp2", sharpen_gaussian(&band, 0.6, 3.0)),
-            ("bin", threshold(&band, level, ThresholdType::Binary)),
-        ];
-        for (name, img) in &variants {
-            for scale in [1u32, 2, 3] {
-                let (sw, sh) = (w * scale, h * scale);
-                let work = if scale == 1 { img.clone() } else { resize(img, sw, sh, FilterType::CatmullRom) };
-                if let Some(d) = RoiDecoder::for_test().scan_gray(work.as_raw(), sw, sh) {
-                    eprintln!("HIT {name} x{scale}: {} {}", d.text, d.format);
-                }
-            }
-        }
-        eprintln!("done");
-    }
-}
-
-#[cfg(test)]
-mod scratch9 {
-    use image::ImageReader;
-
-    #[test]
-    fn blob_waveform() {
-        let band = ImageReader::open("target/debug-decodes/_band.png")
-            .unwrap().decode().unwrap().to_luma8();
-        let (w, _h) = band.dimensions();
-        // y=85 剖面原始灰度值：W60 之后码区从 x≈60 开始
-        let y = 85u32;
-        let vals: Vec<u32> = (0..w).map(|x| band.get_pixel(x, y)[0] as u32).collect();
-        // B47 黑块大概在 runs 中部；打印 x=200..320 的原始灰度
-        let s: String = (200..330).map(|x| format!("{:3}", vals[x])).collect::<Vec<_>>().join(" ");
-        eprintln!("x200..330: {s}");
-        let s2: String = (60..200).map(|x| format!("{:3}", vals[x])).collect::<Vec<_>>().join(" ");
-        eprintln!("x60..200: {s2}");
-    }
-}
-
-#[cfg(test)]
-mod scratch10 {
-    use super::RoiDecoder;
-    use image::ImageReader;
-    use image::imageops::{FilterType, resize};
-    use imageproc::contrast::{ThresholdType, adaptive_threshold, otsu_level, threshold};
-    use imageproc::filter::gaussian_blur_f32;
-
-    #[test]
-    fn flatfield_decode() {
-        let band = ImageReader::open("target/debug-decodes/_band.png")
-            .unwrap().decode().unwrap().to_luma8();
-        let (w, h) = band.dimensions();
-        // 平场校正：I' = I - blur(I) + 128，去掉慢变光照、提升局部对比
-        let bg = gaussian_blur_f32(&band, 8.0);
-        let mut flat = band.clone();
-        for (p, b) in flat.pixels_mut().zip(bg.pixels()) {
-            let v = p[0] as i32 - b[0] as i32 + 128;
-            p[0] = v.clamp(0, 255) as u8;
-        }
-        flat.save("target/debug-decodes/_flat.png").unwrap();
-        let at = adaptive_threshold(&band, 6, 5);
-        at.save("target/debug-decodes/_at.png").unwrap();
-        // 对整幅转正图也做平场，避免条带裁剪的运气成分
-        let full = ImageReader::open("target/debug-decodes/_deskewed.png")
-            .unwrap().decode().unwrap().to_luma8();
-        let fbg = gaussian_blur_f32(&full, 8.0);
-        let mut fflat = full.clone();
-        for (p, b) in fflat.pixels_mut().zip(fbg.pixels()) {
-            let v = p[0] as i32 - b[0] as i32 + 128;
-            p[0] = v.clamp(0, 255) as u8;
-        }
-        let variants: Vec<(&str, _)> = vec![
-            ("band-flat", flat.clone()),
-            ("band-adaptiveth", at),
-            ("full-flat", fflat),
-        ];
-        for (name, img) in &variants {
-            let (iw, ih) = img.dimensions();
-            for scale in [1u32, 2] {
-                let (sw, sh) = (iw * scale, ih * scale);
-                let work = if scale == 1 { img.clone() } else { resize(img, sw, sh, FilterType::CatmullRom) };
-                if let Some(d) = RoiDecoder::for_test().scan_gray(work.as_raw(), sw, sh) {
-                    eprintln!("HIT {name} x{scale}: text={} format={}", d.text, d.format);
-                }
-            }
-        }
-        // 平场后再二值化
-        let lv = otsu_level(&flat);
-        let bf = threshold(&flat, lv, ThresholdType::Binary);
-        if let Some(d) = RoiDecoder::for_test().scan_gray(bf.as_raw(), w, h) {
-            eprintln!("HIT band-flat-bin: text={} format={}", d.text, d.format);
-        }
-        eprintln!("done");
     }
 }

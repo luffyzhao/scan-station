@@ -1,5 +1,9 @@
 use super::device;
-use super::types::{CameraState, CameraStatus, OpenCameraRequest, PreviewEvent, RecordingResult};
+use super::network::RtspSession;
+use super::types::{
+    CameraSource, CameraState, CameraStatus, OpenCameraRequest, PreviewEvent, RecordingResult,
+    SourceFrame,
+};
 use crate::monitor::{
     BarcodeDetection, MonitorRequest, MonitorStatus, MonitorWorker, SharedMonitorStatus,
 };
@@ -17,7 +21,6 @@ use image::{Rgb, RgbImage};
 use imageproc::drawing::{draw_hollow_polygon_mut, draw_hollow_rect_mut};
 use imageproc::point::Point;
 use imageproc::rect::Rect;
-use nokhwa::Buffer;
 use nokhwa::CallbackCamera;
 use nokhwa::pixel_format::RgbFormat;
 use nokhwa::utils::CameraIndex;
@@ -76,8 +79,37 @@ struct ActiveEncoder {
     dropped_at_start: u64,
 }
 
+/// 信号源：本机采集设备，或已建立出流的 RTSP 会话。
+enum CaptureSource {
+    Native(CallbackCamera),
+    Network(RtspSession),
+}
+
+impl CaptureSource {
+    fn shutdown(&mut self) {
+        match self {
+            Self::Native(camera) => {
+                if let Err(error) = camera.stop_stream() {
+                    eprintln!("停止摄像头采集失败：{error}");
+                }
+            }
+            // 中断回调让阻塞中的 av_read_frame 立刻返回，随后 join 读取线程。
+            Self::Network(session) => session.shutdown(),
+        }
+    }
+}
+
+/// 打开阶段确定下来的信号源与它真实的分辨率、帧率。
+struct OpenedSource {
+    source: CaptureSource,
+    width: u32,
+    height: u32,
+    fps: u32,
+    label: String,
+}
+
 pub struct CameraSession {
-    camera: CallbackCamera,
+    source: CaptureSource,
     control_tx: Sender<ControlCommand>,
     worker: Option<JoinHandle<()>>,
     encoder_command_tx: Sender<EncoderCommand>,
@@ -90,6 +122,76 @@ pub struct CameraSession {
     fps: u32,
 }
 
+/// 按 `CameraSource` 建立信号源。本机设备只创建（不启动）采集对象，
+/// RTSP 则阻塞到首帧解出，以便拿到码流的真实分辨率。
+fn open_source(
+    request: &OpenCameraRequest,
+    frame_tx: &Sender<SourceFrame>,
+    dropped: &Arc<AtomicU64>,
+) -> Result<OpenedSource, String> {
+    match &request.source {
+        CameraSource::Device { index } => {
+            let index = *index;
+            let (requested_format, selected_format) = device::requested_format(request, index);
+            let callback_tx = frame_tx.clone();
+            let callback_dropped = Arc::clone(dropped);
+            let camera = CallbackCamera::new(
+                CameraIndex::Index(index),
+                requested_format,
+                move |buffer| {
+                    if callback_tx.try_send(SourceFrame::Native(buffer)).is_err() {
+                        callback_dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                },
+            )
+            .map_err(|error| format!("打开摄像头 {index} 失败：{error}"))?;
+
+            let format = camera
+                .camera_format()
+                .map_err(|error| format!("读取摄像头格式失败：{error}"))?;
+            let width = format.resolution().width();
+            let height = format.resolution().height();
+            // Windows MediaFoundation 刷新格式时可能把 MF_MT_FRAME_RATE 的分母读成 1。
+            // 优先使用打开前从原生格式列表选出的真实帧率。
+            let fps = effective_fps(
+                selected_format.map(|selected| selected.frame_rate()),
+                format.frame_rate(),
+                request.fps,
+            );
+            let label = camera.info().human_name();
+            eprintln!(
+                "摄像头 {index} 打开：{width}x{height} @ {fps}fps，像素格式 {:?}",
+                format.format()
+            );
+
+            Ok(OpenedSource {
+                source: CaptureSource::Native(camera),
+                width,
+                height,
+                fps,
+                label,
+            })
+        }
+        CameraSource::Rtsp { url } => {
+            let session = RtspSession::open(url, frame_tx.clone(), Arc::clone(dropped))?;
+            let width = session.width();
+            let height = session.height();
+            let label = session.label().to_string();
+            // SDP 里的帧率不可靠，录制时间戳统一用请求里的帧率作基准。
+            let fps = request.fps;
+            eprintln!("{label} 出流：{width}x{height}，录制按 {fps}fps 计时");
+
+            Ok(OpenedSource {
+                source: CaptureSource::Network(session),
+                width,
+                height,
+                fps,
+                label,
+            })
+        }
+    }
+}
+
 impl CameraSession {
     pub fn open(
         app: AppHandle,
@@ -98,51 +200,25 @@ impl CameraSession {
     ) -> Result<Self, String> {
         request.validate()?;
 
-        let (frame_tx, frame_rx) = bounded::<Buffer>(FRAME_QUEUE_SIZE);
+        let (frame_tx, frame_rx) = bounded::<SourceFrame>(FRAME_QUEUE_SIZE);
         let (control_tx, control_rx) = bounded::<ControlCommand>(16);
         let dropped_frames = Arc::new(AtomicU64::new(0));
-        let callback_dropped = Arc::clone(&dropped_frames);
-        let callback_tx = frame_tx.clone();
-        let (requested_format, selected_format) = device::requested_format(request);
 
-        let mut camera = CallbackCamera::new(
-            CameraIndex::Index(request.index),
-            requested_format,
-            move |buffer| {
-                if callback_tx.try_send(buffer).is_err() {
-                    callback_dropped.fetch_add(1, Ordering::Relaxed);
-                }
-            },
-        )
-        .map_err(|error| format!("打开摄像头 {} 失败：{error}", request.index))?;
-
-        let format = camera
-            .camera_format()
-            .map_err(|error| format!("读取摄像头格式失败：{error}"))?;
-        let width = format.resolution().width();
-        let height = format.resolution().height();
-        // Windows MediaFoundation 刷新格式时可能把 MF_MT_FRAME_RATE 的分母读成 1。
-        // 优先使用打开前从原生格式列表选出的真实帧率。
-        let fps = effective_fps(
-            selected_format.map(|selected| selected.frame_rate()),
-            format.frame_rate(),
-            request.fps,
-        );
-        let device_name = camera.info().human_name();
-        eprintln!(
-            "摄像头 {} 打开：{}x{} @ {}fps，像素格式 {:?}",
-            request.index,
+        // 先建立信号源：两条路径都在这里把真实分辨率与帧率定下来，
+        // 后面的 worker 与编码线程只依赖这几个数值。
+        let OpenedSource {
+            mut source,
             width,
             height,
             fps,
-            format.format()
-        );
+            label,
+        } = open_source(request, &frame_tx, &dropped_frames)?;
 
         {
             let mut current = status.write().map_err(|_| "状态锁已损坏")?;
             *current = CameraStatus::default();
             current.state = CameraState::Capturing;
-            current.device_name = Some(device_name);
+            current.device_name = Some(label);
             current.width = Some(width);
             current.height = Some(height);
             current.fps = Some(fps);
@@ -193,14 +269,18 @@ impl CameraSession {
             })
             .map_err(|error| format!("启动摄像头处理线程失败：{error}"))?;
 
-        if let Err(error) = camera.open_stream() {
+        // 本机设备到这里才真正启动采集，保证 worker 已在消费帧队列；
+        // RTSP 源在 open_source 里已经开始出流，不需要重复启动。
+        if let CaptureSource::Native(camera) = &mut source
+            && let Err(error) = camera.open_stream()
+        {
             let _ = control_tx.send(ControlCommand::Shutdown);
             let _ = worker.join();
             return Err(format!("启动摄像头采集失败：{error}"));
         }
 
         Ok(Self {
-            camera,
+            source,
             control_tx,
             worker: Some(worker),
             encoder_command_tx,
@@ -279,9 +359,8 @@ impl CameraSession {
 
 impl Drop for CameraSession {
     fn drop(&mut self) {
-        if let Err(error) = self.camera.stop_stream() {
-            eprintln!("停止摄像头采集失败：{error}");
-        }
+        // 先停信号源：本机设备停流，RTSP 置位中断标记让阻塞读立刻返回。
+        self.source.shutdown();
         let _ = self.control_tx.send(ControlCommand::Shutdown);
         if let Some(worker) = self.worker.take()
             && worker.join().is_err()
@@ -398,7 +477,7 @@ impl CameraManager {
 #[allow(clippy::too_many_arguments)]
 fn run_worker(
     app: AppHandle,
-    frame_rx: Receiver<Buffer>,
+    frame_rx: Receiver<SourceFrame>,
     control_rx: Receiver<ControlCommand>,
     status: SharedStatus,
     monitor_status: SharedMonitorStatus,
@@ -427,17 +506,34 @@ fn run_worker(
         }
 
         match frame_rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(buffer) => {
+            Ok(frame) => {
                 let decode_started = Instant::now();
-                if let Err(error) = buffer.decode_image_to_buffer::<RgbFormat>(&mut rgb) {
-                    set_frame_error(
-                        &status,
-                        recording_shared.recording.load(Ordering::Relaxed),
-                        format!("解码摄像头帧失败：{error}"),
-                    );
-                    continue;
-                }
+                let decoded: Result<(u32, u32, &[u8]), String> = match &frame {
+                    SourceFrame::Native(buffer) => {
+                        match buffer.decode_image_to_buffer::<RgbFormat>(&mut rgb) {
+                            Ok(()) => Ok((width, height, rgb.as_slice())),
+                            Err(error) => Err(format!("解码摄像头帧失败：{error}")),
+                        }
+                    }
+                    // RTSP 帧已在读取线程解成 RGB24；尺寸以帧为准，可能与请求不同。
+                    SourceFrame::Network(network) => Ok((
+                        network.width,
+                        network.height,
+                        network.data.as_slice(),
+                    )),
+                };
                 diag_decode += decode_started.elapsed();
+                let (frame_width, frame_height, pixels) = match decoded {
+                    Ok(value) => value,
+                    Err(error) => {
+                        set_frame_error(
+                            &status,
+                            recording_shared.recording.load(Ordering::Relaxed),
+                            error,
+                        );
+                        continue;
+                    }
+                };
 
                 let dropped = dropped_frames.load(Ordering::Relaxed);
                 if let Ok(mut current) = status.write() {
@@ -448,7 +544,7 @@ fn run_worker(
                 }
 
                 if let Some(worker) = monitor.as_ref() {
-                    worker.submit(width, height, &rgb);
+                    worker.submit(frame_width, frame_height, pixels);
                 }
 
                 if last_preview.elapsed() >= PREVIEW_INTERVAL {
@@ -457,7 +553,7 @@ fn run_worker(
                         .read()
                         .map(|current| current.detections.clone())
                         .unwrap_or_default();
-                    emit_preview(&app, &rgb, width, height, &detections);
+                    emit_preview(&app, pixels, frame_width, frame_height, &detections);
                     diag_preview += preview_started.elapsed();
                     last_preview = Instant::now();
                 }
@@ -466,9 +562,7 @@ fn run_worker(
                 // 队列满说明编码持续跟不上，计为丢弃；编码线程内的错误由它自行收尾上报。
                 let encode_started = Instant::now();
                 if recording_shared.recording.load(Ordering::Relaxed)
-                    && encoder_frame_tx
-                        .try_send(Arc::from(rgb.as_slice()))
-                        .is_err()
+                    && encoder_frame_tx.try_send(Arc::from(pixels)).is_err()
                 {
                     dropped_frames.fetch_add(1, Ordering::Relaxed);
                 }
@@ -881,6 +975,7 @@ mod tests {
 
     #[test]
     fn bench_nv12_decode_and_preview_cost() {
+        use nokhwa::Buffer;
         use nokhwa::utils::{FrameFormat, Resolution};
 
         let (width, height) = (1920u32, 1080u32);

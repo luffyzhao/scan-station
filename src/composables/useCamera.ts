@@ -5,11 +5,31 @@ import { openPath } from "@tauri-apps/plugin-opener";
 import type {
   CameraDevice,
   CameraPreview,
+  CameraSource,
   CameraStatus,
   MonitorStatus,
   Operation,
   RecordingResult,
 } from "../types";
+
+/** RTSP 地址本地缓存键：下次启动直接回填上一次连过的地址。 */
+const RTSP_STORAGE_KEY = "luffy-workstation.rtsp-url";
+
+function readStoredRtspUrl(): string {
+  try {
+    return window.localStorage.getItem(RTSP_STORAGE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function storeRtspUrl(url: string) {
+  try {
+    window.localStorage.setItem(RTSP_STORAGE_KEY, url);
+  } catch {
+    // 隐私模式下 localStorage 可能不可用，忽略即可。
+  }
+}
 
 /** 摄像头会话：设备枚举、打开/关闭、状态轮询、预览事件、录制与操作锁。 */
 export function useCamera() {
@@ -19,6 +39,9 @@ export function useCamera() {
   const width = ref(640);
   const height = ref(480);
   const fps = ref(30);
+  /** 信号源类型：本机采集设备，或局域网 RTSP 摄像头。 */
+  const sourceMode = ref<"device" | "rtsp">("device");
+  const rtspUrl = ref(readStoredRtspUrl());
   const status = ref<CameraStatus | null>(null);
   const cameraOpen = ref(false);
   const previewUrl = ref("");
@@ -41,11 +64,20 @@ export function useCamera() {
     devices.value.find((device) => device.index === selectedDeviceIndex.value),
   );
   const formats = computed(() => selectedDevice.value?.formats ?? []);
+  /** RTSP 地址必须带 rtsp/rtsps 协议头且不含空白。 */
+  const rtspUrlValid = computed(() => /^rtsps?:\/\/\S+$/i.test(rtspUrl.value.trim()));
+  const canOpen = computed(() =>
+    sourceMode.value === "rtsp" ? rtspUrlValid.value : selectedDeviceIndex.value >= 0,
+  );
   const busy = computed(() => operation.value !== "");
   const controlsLocked = computed(() => cameraOpen.value || busy.value);
   const statusText = computed(() => {
-    if (operation.value === "open") return "正在打开摄像头…";
-    if (operation.value === "close") return "正在关闭摄像头…";
+    if (operation.value === "open") {
+      return sourceMode.value === "rtsp" ? "正在连接 RTSP…" : "正在打开摄像头…";
+    }
+    if (operation.value === "close") {
+      return sourceMode.value === "rtsp" ? "正在断开 RTSP…" : "正在关闭摄像头…";
+    }
     if (operation.value === "start") return "正在开始录制…";
     if (operation.value === "stop") return "正在停止录制…";
     if (operation.value === "monitor-start") return "正在启动条码监听…";
@@ -176,15 +208,31 @@ export function useCamera() {
   }
 
   async function openCamera() {
+    if (busy.value || cameraOpen.value) return;
+
+    const useRtsp = sourceMode.value === "rtsp";
     const device = selectedDevice.value;
-    if (!device || busy.value || cameraOpen.value) {
-      if (!device) errorMessage.value = "请先选择摄像头设备。";
+    if (!useRtsp && !device) {
+      errorMessage.value = "请先选择摄像头设备。";
       return;
     }
-    if (width.value <= 0 || height.value <= 0 || fps.value <= 0) {
+    if (useRtsp && !rtspUrlValid.value) {
+      errorMessage.value = "请填写有效的 RTSP 地址（rtsp:// 或 rtsps:// 开头，且不含空格）。";
+      return;
+    }
+    if (!useRtsp && (width.value <= 0 || height.value <= 0 || fps.value <= 0)) {
       errorMessage.value = "宽度、高度和帧率必须大于 0。";
       return;
     }
+    if (fps.value <= 0) {
+      errorMessage.value = "帧率必须大于 0。";
+      return;
+    }
+
+    const url = rtspUrl.value.trim();
+    const source: CameraSource = useRtsp
+      ? { kind: "rtsp", url }
+      : { kind: "device", index: device!.index };
 
     operation.value = "open";
     clearError();
@@ -193,9 +241,10 @@ export function useCamera() {
     previewUrl.value = "";
     previewCapturedAtMs.value = null;
     try {
-      await invoke("open_camera", {
+      // 后端返回的是打开后的真实状态：RTSP 的分辨率来自码流，不能沿用表单值。
+      const current = await invoke<CameraStatus>("open_camera", {
         request: {
-          index: device.index,
+          source,
           width: width.value,
           height: height.value,
           fps: fps.value,
@@ -203,19 +252,21 @@ export function useCamera() {
       });
       if (disposed.value) return;
       cameraOpen.value = true;
+      if (useRtsp) storeRtspUrl(url);
       status.value = {
-        state: "capturing",
-        deviceName: device.name,
-        width: width.value,
-        height: height.value,
-        fps: fps.value,
-        capturedFrames: 0,
-        encodedFrames: 0,
-        droppedFrames: 0,
-        monitor: emptyMonitorStatus(),
+        ...current,
+        state: current.state === "idle" ? "capturing" : current.state,
+        deviceName: current.deviceName ?? (useRtsp ? url : device?.name ?? null),
+        monitor: current.monitor ?? emptyMonitorStatus(),
       };
+      if (current.width && current.height) {
+        // 把码流真实参数回填到链路，避免录制/预览标注继续显示表单里的旧值。
+        width.value = current.width;
+        height.value = current.height;
+      }
+      if (current.fps) fps.value = current.fps;
     } catch (error) {
-      if (!disposed.value) errorMessage.value = `打开摄像头失败：${errorText(error)}`;
+      if (!disposed.value) errorMessage.value = `打开信号源失败：${errorText(error)}`;
     } finally {
       operation.value = "";
     }
@@ -340,6 +391,10 @@ export function useCamera() {
     width,
     height,
     fps,
+    sourceMode,
+    rtspUrl,
+    rtspUrlValid,
+    canOpen,
     status,
     cameraOpen,
     previewUrl,

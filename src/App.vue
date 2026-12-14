@@ -48,7 +48,7 @@ const stageDeviceName = computed(
           :frame-height="monitor.frameHeight.value"
           :device-name="stageDeviceName"
           :camera-open="camera.cameraOpen.value"
-          :can-open="camera.selectedDeviceIndex.value >= 0"
+          :can-open="camera.canOpen.value"
           :busy="camera.busy.value"
           :operation="camera.operation.value"
           :is-recording="camera.isRecording.value"
@@ -66,6 +66,8 @@ const stageDeviceName = computed(
 
         <aside class="app-panel app-controls" aria-label="摄像头控制台">
           <SourcePanel
+            v-model:source-mode="camera.sourceMode.value"
+            v-model:rtsp-url="camera.rtspUrl.value"
             v-model:selected-device-index="camera.selectedDeviceIndex.value"
             v-model:selected-format-index="camera.selectedFormatIndex.value"
             v-model:width="camera.width.value"
@@ -79,6 +81,8 @@ const stageDeviceName = computed(
             :camera-open="camera.cameraOpen.value"
             :busy="camera.busy.value"
             :operation="camera.operation.value"
+            :can-open="camera.canOpen.value"
+            :rtsp-url-valid="camera.rtspUrlValid.value"
             @refresh="camera.refreshDevices"
             @open="camera.openCamera"
             @close="camera.closeCamera"

@@ -1,27 +1,31 @@
 # Luffy Workstation
 
-Vue 3 + TypeScript + Tauri 2 桌面应用。摄像头链路基于 nokhwa + FFmpeg 做预览与 H.264/MP4 录制；条码监听跑独立 YOLO 线程定位目标，zedbar 只解一维码。Track 管存在与位置，解码只更新内容与 ROI：成功后用 zedbar bounds 收紧，失败只放大 ROI 或请求重定位，不删 Track。
+Vue 3 + TypeScript + Tauri 2 桌面应用。摄像头链路基于 nokhwa + FFmpeg 做预览与 H.264/MP4 录制，信号源可以是本机采集设备，也可以是局域网 RTSP 摄像头（ffmpeg-next 拉流，强制 TCP）；条码监听跑独立 YOLO 线程定位目标，zedbar 只解一维码。Track 管存在与位置，解码只更新内容与 ROI：成功后用 zedbar bounds 收紧，失败只放大 ROI 或请求重定位，不删 Track。
 
 ## 摄像头架构
 
 ```text
-nokhwa CallbackCamera
-        │ 原始 Buffer（有界队列，满时丢帧）
-        ▼
-camera-pipeline worker
-        ├─ RGB24 ─ 限频 JPEG ─ Tauri camera-preview event ─ Vue <img>
-        └─ RGB24 ─ ffmpeg-next swscale(yuv420p) ─ libx264 ─ MP4 mux
+nokhwa CallbackCamera          camera/network.rs RTSP reader
+        │ 原始 Buffer              │ H.264 → RGB24（TCP 拉流）
+        └──────────┬────────────────┘
+                   ▼  有界队列，满时丢帧并计数
+          camera-pipeline worker
+                ├─ RGB24 ─ 限频 JPEG ─ Tauri camera-preview event ─ Vue <img>
+                └─ RGB24 ─ ffmpeg-next swscale(yuv420p) ─ libx264 ─ MP4 mux
 ```
 
 后端位于 `src-tauri/src`：
 
 - `camera/device.rs`：设备枚举、格式查询和采集格式选择。
-- `camera/session.rs`：单摄像头状态机、背压、预览、录制控制及资源回收。
-- `camera/types.rs`：前后端 DTO。
+- `camera/network.rs`：RTSP 读取线程，TCP 传输、首帧探测分辨率、断线重连与可中断关闭。
+- `camera/session.rs`：单信号源状态机、背压、预览、录制控制及资源回收。
+- `camera/types.rs`：前后端 DTO 与 `CameraSource`。
 - `video/encoder.rs`：进程内 ffmpeg-next 编码器，负责 RGB24→YUV420P、libx264、时间戳和 MP4 trailer。
 - `commands.rs`：Tauri command 薄适配层。
 
 采集回调不执行图像处理。原始帧队列容量为 4，编码或解码跟不上时会丢帧并计数，避免内存持续增长。预览默认限制为约 8 FPS，不影响录制帧率。
+
+RTSP 源在读取线程内完成 H.264 解码与 RGB24 转换，worker 拿到的已是像素数据，因此预览、监听、录制三条下游路径与本机设备完全一致。地址固定用 `rtsp_transport=tcp` 打开（部分 IP 摄像头只接受 interleaved 传输），读取线程带 interrupt callback 可被立即打断，断线后按 1→8 秒退避重连。分辨率取自码流，界面里的“录制帧率基准”只决定 MP4 时间戳。
 
 ## 条码监听
 
@@ -53,8 +57,11 @@ Track 的建/删只看 YOLO 关联：连续 3 次未命中或连续 3 次越出 
 执行依赖初始化：
 
 ```powershell
+powershell -ExecutionPolicy Bypass -File scripts/setup-rust.ps1
 powershell -ExecutionPolicy Bypass -File scripts/setup-ffmpeg.ps1
 ```
+
+`setup-rust.ps1` 检测并安装 Rustup（stable 工具链）和 Visual Studio 2022 Build Tools 的 C++ 工作负载；已安装时会跳过。Build Tools 下载量数 GB，首次运行耗时较长。
 
 脚本将依赖放入 `.vendor`，生成本机 `.cargo/config.toml`。它优先使用现有 LLVM/libclang；没有时使用项目内 wheel 中的 libclang。FFmpeg 和 libx264 为 GPL 构建，分发时需要同时遵守对应许可证。
 
@@ -64,6 +71,7 @@ Windows 构建脚本会把所需 FFmpeg DLL 复制到 target 目录，开发和�
 
 ```powershell
 pnpm install
+powershell -ExecutionPolicy Bypass -File scripts/setup-rust.ps1
 powershell -ExecutionPolicy Bypass -File scripts/setup-ffmpeg.ps1
 pnpm tauri dev
 ```

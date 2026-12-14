@@ -65,12 +65,14 @@ fn compatible_formats(index: u32) -> Result<Vec<CameraFormatDto>, String> {
     Ok(formats)
 }
 
+/// 按请求参数从设备真实格式里挑选采集格式；`index` 来自 `CameraSource::Device`。
 pub fn requested_format(
     request: &OpenCameraRequest,
+    index: u32,
 ) -> (RequestedFormat<'static>, Option<CameraFormat>) {
     // nokhwa 的 Closest 会先匹配 FrameFormat；摄像头不支持 MJPEG 时会直接失败。
     // 因此先从设备真实格式中选取，再使用 Exact，查询失败时才交给后端选择默认格式。
-    let selected = native_compatible_formats(request.index)
+    let selected = native_compatible_formats(index)
         .map_err(|error| eprintln!("{error}，将使用摄像头默认格式"))
         .ok()
         .and_then(|formats| select_best_format(&formats, request));
@@ -119,12 +121,13 @@ const fn frame_format_rank(format: FrameFormat) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    use super::types::CameraSource;
     use super::*;
     use nokhwa::utils::Resolution;
 
     fn request() -> OpenCameraRequest {
         OpenCameraRequest {
-            index: 0,
+            source: CameraSource::Device { index: 0 },
             width: 640,
             height: 480,
             fps: 30,

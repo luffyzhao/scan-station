@@ -15,6 +15,11 @@ export interface CameraDevice {
   formats: CameraFormatDto[];
 }
 
+/** 采集源，与后端 `CameraSource` 的内部标签枚举对应。 */
+export type CameraSource =
+  | { kind: "device"; index: number }
+  | { kind: "rtsp"; url: string };
+
 export interface CameraStatus {
   state: "idle" | "capturing" | "recording" | "stopping" | "error";
   deviceName?: string | null;

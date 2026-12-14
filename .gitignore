@@ -32,6 +32,9 @@ dist-ssr
 /recordings/
 debug-decodes/
 
+# Local ONNX models (training / exports)
+models/
+
 # Local agent / IDE data (not committed)
 /.claude/
 /.workbuddy/

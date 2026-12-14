@@ -2489,6 +2489,7 @@ dependencies = [
  "ffmpeg-next",
  "image",
  "imageproc",
+ "ndarray",
  "nokhwa",
  "serde",
  "serde_json",

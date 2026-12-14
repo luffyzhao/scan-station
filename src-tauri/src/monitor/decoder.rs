@@ -1,7 +1,8 @@
 use super::rectify::{RectifyInfo, RectifyOptions, rectify_with_info};
+use super::rotation::crop_obb;
 use super::types::RgbFrame;
-use image::GrayImage;
 use image::imageops::{FilterType, resize};
+use image::{GrayImage, RgbImage};
 use imageproc::filter::gaussian_blur_f32;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -44,10 +45,6 @@ pub struct RoiDecoder {
     /// 逐 Track 的多帧平均状态：条码静止（ROI 逐帧不变）时累积灰度，
     /// 压掉热敏打印抖动与读出噪声；解码成功即清除。
     avg_states: HashMap<u64, AvgState>,
-    /// 最近一次 zedbar 成功解码时实际扫描的灰度图及其尺寸。
-    /// 可能是横向放大图（2×/4×）或多帧平均图，不是原始 YOLO ROI；
-    /// 仅 debug_dir 启用时填充，供 save_debug_roi 原样落盘。
-    last_decoded_image: Option<(Vec<u8>, u32, u32)>,
 }
 
 /// 多帧平均累积窗口：集满 AVG_FRAMES 帧后产出一张平均图并重开窗口。
@@ -113,20 +110,17 @@ fn config_with(symbols: &[SymbolType]) -> DecoderConfig {
     config.position_tracking(true).retry_undecoded_regions(true)
 }
 
-/// 解码失败：tag 是调试图文件名用的 ASCII 标签，message 展示在 UI，
-/// image 是 zedbar 最后一次实际扫描却没解出的画面（仅 debug 落盘时填充）。
+/// 解码失败：tag 是调试图文件名用的 ASCII 标签，message 展示在 UI。
 struct DecodeFailure {
     tag: &'static str,
     message: String,
-    image: Option<(Vec<u8>, u32, u32)>,
 }
 
 impl DecodeFailure {
-    fn new(tag: &'static str, message: &str, image: Option<(Vec<u8>, u32, u32)>) -> Self {
+    fn new(tag: &'static str, message: &str) -> Self {
         Self {
             tag,
             message: message.into(),
-            image,
         }
     }
 }
@@ -159,7 +153,6 @@ impl RoiDecoder {
             debug_dir: debug_dir_from_env(),
             debug_seq: 0,
             avg_states: HashMap::new(),
-            last_decoded_image: None,
         }
     }
 
@@ -171,7 +164,6 @@ impl RoiDecoder {
             debug_dir: None,
             debug_seq: 0,
             avg_states: HashMap::new(),
-            last_decoded_image: None,
         }
     }
 
@@ -180,11 +172,23 @@ impl RoiDecoder {
     /// 1× 失败且非糊帧时按宽度自适应横向放大重试（一维码只需要横向分辨率）。
     /// 单帧全败且条码静止（ROI 逐帧不变）时，累积 AVG_FRAMES 帧做平均降噪再试：
     /// 热敏打印抖动和读出噪声是逐帧随机的，平均能把有效信噪比提升 √N 倍。
+    #[cfg(test)]
     pub fn decode_roi(
         &mut self,
         frame: &RgbFrame,
         roi: (u32, u32, u32, u32),
         track_id: u64,
+    ) -> Result<DecodedBarcode, String> {
+        self.decode_roi_with_debug_corners(frame, roi, track_id, None)
+    }
+
+    /// 与 decode_roi 使用完全相同的解码输入；四角点只决定调试图如何旋转裁剪。
+    pub(crate) fn decode_roi_with_debug_corners(
+        &mut self,
+        frame: &RgbFrame,
+        roi: (u32, u32, u32, u32),
+        track_id: u64,
+        debug_corners: Option<[[f32; 2]; 4]>,
     ) -> Result<DecodedBarcode, String> {
         let (x, y, width, height) = roi;
         let origin = [x as f32, y as f32];
@@ -195,9 +199,6 @@ impl RoiDecoder {
                 Ok(decoded)
             }
             Err(failure) => {
-                // 失败图取自 zedbar 最后一次实际扫描的输入（可能已横向放大），而非原始
-                // YOLO ROI；先取走，避免下面多帧平均重试再把快照覆盖掉。
-                let failed_image = failure.image;
                 let (save_due, averaged) = self.accumulate(track_id, roi, &gray);
                 if let Some(avg) = averaged {
                     // 平均后再轻糊一层：压掉残余斑点（尤其静区），否则残余噪声会被当成假条。
@@ -209,9 +210,9 @@ impl RoiDecoder {
                                 self.avg_states.remove(&track_id);
                                 return Ok(decoded);
                             }
-                            // 平均帧也失败：存 zedbar 实际扫描并失败的那张（可能同样被放大过）。
-                            Err(avg_failure) => {
-                                self.save_debug_failure(track_id, "avg", avg_failure.image);
+                            // 平均帧也失败：保存原帧检测区域（OBB 则旋转裁剪）。
+                            Err(_) => {
+                                self.save_debug_failure(frame, roi, track_id, "avg", debug_corners);
                             }
                         }
                     }
@@ -219,7 +220,7 @@ impl RoiDecoder {
                 // 原始失败帧节流落盘：第 1 帧必存，之后每 10 帧一张
                 //（Track 不再因失败被删，不节流会刷爆磁盘）。
                 if save_due {
-                    self.save_debug_failure(track_id, failure.tag, failed_image);
+                    self.save_debug_failure(frame, roi, track_id, failure.tag, debug_corners);
                 }
                 Err(failure.message)
             }
@@ -270,18 +271,6 @@ impl RoiDecoder {
         (save_due, averaged)
     }
 
-    /// zedbar 本次实际扫描的输入图快照：只有调试落盘开启时才拷贝。
-    fn failure_snapshot(
-        &self,
-        gray: &[u8],
-        width: u32,
-        height: u32,
-    ) -> Option<(Vec<u8>, u32, u32)> {
-        self.debug_dir
-            .as_ref()
-            .map(|_| (gray.to_vec(), width, height))
-    }
-
     /// 用整套 rectify 流程回正 ROI：剥边框 → 投影方差估角 → 旋转扩画布 → 内容裁剪。
     /// 灰图转成 RGBA 三通道送入；倾角过小时跳过（rectify 仍会剥边/裁剪，无谓损伤）。
     /// 返回回正后的灰图与位置变换，供把 bounds 还原到原 ROI。
@@ -310,9 +299,7 @@ impl RoiDecoder {
         scale: f32,
     ) -> DecodedBarcode {
         let mut decoded = map_bounds(decoded, [0.0, 0.0], 1.0 / scale, 1.0);
-        decoded.bounds = decoded
-            .bounds
-            .map(|bounds| info.map_bounds_back(bounds));
+        decoded.bounds = decoded.bounds.map(|bounds| info.map_bounds_back(bounds));
         map_bounds(decoded, origin, 1.0, 1.0)
     }
 
@@ -365,62 +352,43 @@ impl RoiDecoder {
                     let (sw, sh) = scaled.dimensions();
                     if let Some(decoded) = self.scan_gray(scaled.as_raw(), sw, sh) {
                         return Ok(Self::map_deskewed(
-                            decoded, &info, origin, 1.0 / scale as f32,
+                            decoded,
+                            &info,
+                            origin,
+                            1.0 / scale as f32,
                         ));
                     }
-                    // 快照是 zedbar 最后一次实际扫描的「回正 + 放大」图。
                     return Err(DecodeFailure::new(
                         "deskew-scaled",
                         "回正放大后仍未识别到条码",
-                        self.failure_snapshot(scaled.as_raw(), sw, sh),
                     ));
                 }
-                // 快照是 zedbar 最后一次实际扫描的回正图。
-                return Err(DecodeFailure::new(
-                    "deskew",
-                    "回正后仍未识别到条码",
-                    self.failure_snapshot(deskewed.as_raw(), dw, dh),
-                ));
+                return Err(DecodeFailure::new("deskew", "回正后仍未识别到条码"));
             }
         }
 
-        // 全部重试失败：按原因归类，快照用 zedbar 最后一次实际扫描的输入。
+        // 全部重试失败：按原因归类。
         if blurry {
-            return Err(DecodeFailure::new(
-                "blurry",
-                "画面模糊，跳过一次解码",
-                self.failure_snapshot(gray, width, height),
-            ));
+            return Err(DecodeFailure::new("blurry", "画面模糊，跳过一次解码"));
         }
-        let Some(image) = GrayImage::from_raw(width, height, gray.to_vec()) else {
-            return Err(DecodeFailure::new(
-                "badbuf",
-                "ROI 灰度缓冲大小不匹配",
-                self.failure_snapshot(gray, width, height),
-            ));
-        };
-        let scaled = resize(
-            &image,
-            width.saturating_mul(scale),
-            height,
-            FilterType::CatmullRom,
-        );
-        let (sw, sh) = scaled.dimensions();
-        Err(DecodeFailure::new(
-            "nodecode",
-            "未识别到可解码条码",
-            self.failure_snapshot(scaled.as_raw(), sw, sh),
-        ))
+        if GrayImage::from_raw(width, height, gray.to_vec()).is_none() {
+            return Err(DecodeFailure::new("badbuf", "ROI 灰度缓冲大小不匹配"));
+        }
+        Err(DecodeFailure::new("nodecode", "未识别到可解码条码"))
     }
 
-    /// 开发调试：把 zedbar 成功解码时实际扫描的灰度图保存为 PNG。
-    /// 图来自 scan_gray 成功瞬间的缓存，可能是横向放大图（2×/4×）或多帧平均图，
-    /// 而非原始 YOLO ROI——落盘内容即解码器真正看到的画面。
-    /// 仅在 debug_dir 启用且本轮有成功解码时生效；文件名带自增序号，排序即时间序。
-    pub(crate) fn save_debug_roi(&mut self, track_id: u64, decoded: &DecodedBarcode) {
-        let Some((gray, width, height)) = self.last_decoded_image.take() else {
-            return;
-        };
+    /// 开发调试：保存 YOLO 检测区域的原帧彩色图。
+    /// OBB 使用四角点旋转裁剪，与前端 polygon 一致；普通框保留原矩形 ROI。
+    /// 解码输入不受此影响，仍保留一维码静区与失败重试边距。
+    /// 仅在 debug_dir 启用时生效；文件名带自增序号，排序即时间序。
+    pub(crate) fn save_debug_roi(
+        &mut self,
+        frame: &RgbFrame,
+        roi: (u32, u32, u32, u32),
+        track_id: u64,
+        decoded: &DecodedBarcode,
+        corners: Option<[[f32; 2]; 4]>,
+    ) {
         let text: String = decoded
             .text
             .chars()
@@ -433,35 +401,84 @@ impl RoiDecoder {
             })
             .take(40)
             .collect();
-        self.write_debug_png(
-            &gray,
-            width,
-            height,
+        self.write_debug_crop(
+            frame,
+            roi,
             format!("t{track_id}_{}_{text}", decoded.format),
+            corners,
         );
     }
 
-    /// 解码失败帧落盘：t{id}_FAIL-{tag}.png（糊帧/未识别等）。
-    /// image 是 zedbar 最后一次实际扫描的输入（可能是横向放大图或多帧平均图），
-    /// 而非原始 YOLO ROI；未启用调试目录时 image 为 None，直接跳过。
+    /// 解码失败帧落盘：t{id}_FAIL-{tag}.png；OBB 同样按四角点旋转裁剪。
     fn save_debug_failure(
         &mut self,
+        frame: &RgbFrame,
+        roi: (u32, u32, u32, u32),
         track_id: u64,
         tag: &str,
-        image: Option<(Vec<u8>, u32, u32)>,
+        corners: Option<[[f32; 2]; 4]>,
     ) {
-        let Some((gray, width, height)) = image else {
-            return;
-        };
-        self.write_debug_png(&gray, width, height, format!("t{track_id}_FAIL-{tag}"));
+        self.write_debug_crop(frame, roi, format!("t{track_id}_FAIL-{tag}"), corners);
     }
 
-    fn write_debug_png(&mut self, gray: &[u8], width: u32, height: u32, name: String) {
+    /// 从原帧截 RGB 彩色图落盘；有 OBB 角点时进一步旋转裁剪。
+    fn write_debug_crop(
+        &mut self,
+        frame: &RgbFrame,
+        roi: (u32, u32, u32, u32),
+        name: String,
+        corners: Option<[[f32; 2]; 4]>,
+    ) {
         let Some(dir) = &self.debug_dir else {
             return;
         };
-        let Some(image) = GrayImage::from_raw(width, height, gray.to_vec()) else {
+        let (x, y, width, height) = if let Some(corners) = corners {
+            // 保存图只服从 OBB，不复用可能已收紧或外扩的解码 ROI。
+            let min = |axis: usize| {
+                corners
+                    .iter()
+                    .map(|point| point[axis])
+                    .fold(f32::INFINITY, f32::min)
+            };
+            let max = |axis: usize| {
+                corners
+                    .iter()
+                    .map(|point| point[axis])
+                    .fold(f32::NEG_INFINITY, f32::max)
+            };
+            let x = min(0)
+                .floor()
+                .clamp(0.0, frame.width.saturating_sub(1) as f32) as u32;
+            let y = min(1)
+                .floor()
+                .clamp(0.0, frame.height.saturating_sub(1) as f32) as u32;
+            let right = max(0).ceil().clamp((x + 1) as f32, frame.width as f32) as u32;
+            let bottom = max(1).ceil().clamp((y + 1) as f32, frame.height as f32) as u32;
+            (
+                x,
+                y,
+                right.saturating_sub(x).max(1),
+                bottom.saturating_sub(y).max(1),
+            )
+        } else {
+            roi
+        };
+        let stride = frame.width as usize * 3;
+        let mut pixels = Vec::with_capacity((width * height * 3) as usize);
+        for row in y..y + height {
+            let base = row as usize * stride + x as usize * 3;
+            pixels.extend_from_slice(&frame.data[base..base + width as usize * 3]);
+        }
+        let Some(image) = RgbImage::from_raw(width, height, pixels) else {
             return;
+        };
+        let image = image::DynamicImage::ImageRgb8(image);
+        let image = if let Some(corners) = corners {
+            let local_corners = corners.map(|point| [point[0] - x as f32, point[1] - y as f32]);
+            let rgba = image.to_rgba8();
+            crop_obb(&rgba, local_corners).map_or(image, image::DynamicImage::ImageRgba8)
+        } else {
+            image
         };
         let path = dir.join(format!("{:05}_{name}.png", self.debug_seq));
         self.debug_seq += 1;
@@ -493,11 +510,6 @@ impl RoiDecoder {
                     bounds,
                 })
             });
-        // 解码成功时记下 zedbar 实际看到的画面（可能是放大/平均后的图），
-        // 供 debug 落盘；关闭落盘时不拷贝，避免每次成功都白拷一张图。
-        if decoded.is_some() && self.debug_dir.is_some() {
-            self.last_decoded_image = Some((gray.to_vec(), width, height));
-        }
         decoded
     }
 }
@@ -506,7 +518,10 @@ impl RoiDecoder {
 /// （如泛指 "barcode" 或已关闭的二维码类别）返回空，由调用方回退。
 fn symbologies_for_class(name: &str) -> Vec<SymbolType> {
     let lower = name.to_ascii_lowercase();
-    let compact: String = lower.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let compact: String = lower
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
     if compact.contains("code128") {
         return vec![SymbolType::Code128];
     }
@@ -613,12 +628,7 @@ pub struct TextDeduplicator {
 }
 
 impl TextDeduplicator {
-    pub fn is_duplicate(
-        &mut self,
-        track_id: u64,
-        decoded: &DecodedBarcode,
-        now: Instant,
-    ) -> bool {
+    pub fn is_duplicate(&mut self, track_id: u64, decoded: &DecodedBarcode, now: Instant) -> bool {
         let key = (track_id, decoded.text.clone(), decoded.format.clone());
         let duplicate = self
             .recent
@@ -815,13 +825,17 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
         assert_eq!(names.len(), 1);
-        assert!(names[0].contains("t7_FAIL-blurry"), "unexpected file: {}", names[0]);
+        assert!(
+            names[0].contains("t7_FAIL-blurry"),
+            "unexpected file: {}",
+            names[0]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn failed_decode_saves_the_image_zedbar_actually_scanned() {
-        let dir = std::env::temp_dir().join(format!("ws-debug-fail-scaled-{}", std::process::id()));
+    fn failed_decode_saves_the_yolo_roi_crop() {
+        let dir = std::env::temp_dir().join(format!("ws-debug-fail-crop-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // 60px 宽 < 120 → 1× 失败后横向放大 2× 再试；
@@ -836,24 +850,68 @@ mod tests {
         let frame = frame_from_rgb(rgb);
         let mut decoder = RoiDecoder::for_test();
         decoder.debug_dir = Some(dir.clone());
-        assert!(decoder.decode_roi(&frame, (0, 0, width, height), 9).is_err());
+        assert!(
+            decoder
+                .decode_roi(&frame, (0, 0, width, height), 9)
+                .is_err()
+        );
         // 首帧必存原始失败图；窗口未满 6 帧，此时还没有 avg 图。
         let files: Vec<PathBuf> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .collect();
         assert_eq!(files.len(), 1, "unexpected files: {files:?}");
-        let saved = image::open(&files[0]).unwrap();
+        let saved = image::open(&files[0]).unwrap().to_rgb8();
         assert_eq!(
-            (saved.width(), saved.height()),
-            (width * 2, height),
-            "失败图应是 zedbar 实际扫描的放大图，而不是原始 1× ROI"
+            saved.dimensions(),
+            (width, height),
+            "失败图应是 YOLO ROI 处的原帧彩色截图，而不是放大图"
         );
+        // 彩色：条纹处 RGB 三通道同行同值，但确为 RGB 图而非灰度。
+        assert_eq!(saved.get_pixel(0, 0).0, [255, 255, 255]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_decode_with_obb_saves_rotated_crop() {
+        let dir = std::env::temp_dir().join(format!("ws-debug-obb-crop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rgb = RgbImage::from_pixel(64, 64, image::Rgb([128, 128, 128]));
+        for row in 0..64 {
+            for column in (0..64).step_by(2) {
+                rgb.put_pixel(column, row, image::Rgb([255, 255, 255]));
+            }
+        }
+        let frame = frame_from_rgb(rgb);
+        let mut decoder = RoiDecoder::for_test();
+        decoder.debug_dir = Some(dir.clone());
+        // Ultralytics 角点顺序：右下、右上、左上、左下；目标区域为 20×10。
+        let corners = [[30.0, 20.0], [30.0, 10.0], [10.0, 10.0], [10.0, 20.0]];
+        assert!(
+            decoder
+                .decode_roi_with_debug_corners(&frame, (0, 0, 64, 64), 10, Some(corners))
+                .is_err()
+        );
+
+        let files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let saved = image::open(&files[0]).unwrap();
+        assert_eq!(saved.width(), 20);
+        assert_eq!(saved.height(), 10);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 把条码顺时针倾斜 tilt，返回同尺寸的 RGB 图和对应灰度缓冲。
-    fn tilted_barcode(digits: &str, narrow: u32, bar_height: u32, tilt_deg: f32) -> (RgbImage, Vec<u8>) {
+    fn tilted_barcode(
+        digits: &str,
+        narrow: u32,
+        bar_height: u32,
+        tilt_deg: f32,
+    ) -> (RgbImage, Vec<u8>) {
         use imageproc::geometric_transformations::{Border, Interpolation, rotate_about_center};
         let base = i25_image(digits, narrow, bar_height);
         let tilted = rotate_about_center(
@@ -916,7 +974,11 @@ mod tests {
         let frame = frame_from_rgb(tilted);
         let mut decoder = RoiDecoder::for_test();
         decoder.debug_dir = Some(dir.clone());
-        assert!(decoder.decode_roi(&frame, (0, 0, width, height), 11).is_err());
+        assert!(
+            decoder
+                .decode_roi(&frame, (0, 0, width, height), 11)
+                .is_err()
+        );
         let names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -924,7 +986,7 @@ mod tests {
         assert_eq!(names.len(), 1, "unexpected files: {names:?}");
         assert!(
             names[0].contains("t11_FAIL-deskew"),
-            "失败图应来自旋正分支: {}",
+            "失败原因标签应指向旋正分支: {}",
             names[0]
         );
         let _ = std::fs::remove_dir_all(&dir);

@@ -459,6 +459,7 @@ fn rebuild_tracks(
                 track.detection.y = detection.y;
                 track.detection.width = detection.width;
                 track.detection.height = detection.height;
+                track.detection.corners = detection.corners;
                 track.detection.confidence = detection.confidence;
                 track.fail_streak = 0;
                 track.miss_streak = 0;
@@ -570,20 +571,58 @@ fn predict_frame(
         .map_err(|error| format!("条码推理失败：{error}"))?;
 
     let mut detections = Vec::new();
-    for result in results {
-        let Some(boxes) = result.boxes else {
-            continue;
-        };
+    for result in &results {
+        detections.extend(result_detections(result, origin, frame.width, frame.height));
+    }
+    Ok(detections)
+}
+
+/// 统一 Detect/Pose 的普通框与 OBB 的旋转框。OBB 同时保留四角点和最小轴对齐
+/// 外接框：前者用于界面展示，后者供 Track 关联和 ROI 解码使用。
+fn result_detections(
+    result: &ultralytics_inference::Results,
+    origin: [f32; 2],
+    frame_width: u32,
+    frame_height: u32,
+) -> Vec<BarcodeDetection> {
+    let class_name = |class_id: usize| {
+        result
+            .names
+            .get(&class_id)
+            .map_or("unknown", String::as_str)
+            .to_string()
+    };
+    let mut detections = Vec::new();
+    if let Some(obb) = &result.obb {
+        let corners = obb.xyxyxyxy();
+        let confidence = obb.conf();
+        let classes = obb.cls();
+        for index in 0..obb.len() {
+            let class_id = classes[index] as usize;
+            // 子窗口四角加裁剪原点偏移，映射回原始输入帧坐标系。
+            let point = |corner: usize| {
+                [
+                    corners[[index, corner, 0]] + origin[0],
+                    corners[[index, corner, 1]] + origin[1],
+                ]
+            };
+            detections.push(BarcodeDetection::from_corners(
+                [point(0), point(1), point(2), point(3)],
+                confidence[index],
+                class_id,
+                class_name(class_id),
+                frame_width,
+                frame_height,
+            ));
+        }
+    } else if let Some(boxes) = &result.boxes {
         let xyxy = boxes.xyxy();
+        let confidence = boxes.conf();
+        let classes = boxes.cls();
         for index in 0..boxes.len() {
-            let class_id = boxes.cls()[index] as usize;
-            let class_name = result
-                .names
-                .get(&class_id)
-                .map_or("unknown", String::as_str)
-                .to_string();
+            let class_id = classes[index] as usize;
             let coordinates = xyxy.row(index);
-            // 子窗口坐标加裁剪原点偏移，映射回原始输入帧坐标系；clamp 使用整帧尺寸。
+            // 子窗口坐标加裁剪原点偏移，映射回原始输入帧坐标系。
             detections.push(BarcodeDetection::from_xyxy(
                 [
                     coordinates[0] + origin[0],
@@ -591,15 +630,15 @@ fn predict_frame(
                     coordinates[2] + origin[0],
                     coordinates[3] + origin[1],
                 ],
-                boxes.conf()[index],
+                confidence[index],
                 class_id,
-                class_name,
-                frame.width,
-                frame.height,
+                class_name(class_id),
+                frame_width,
+                frame_height,
             ));
         }
     }
-    Ok(detections)
+    detections
 }
 
 #[cfg(test)]
@@ -830,6 +869,66 @@ mod tests {
     }
 
     // ---- 识别区坐标映射 ----
+
+    fn inference_result() -> ultralytics_inference::Results {
+        ultralytics_inference::Results::new(
+            ndarray::Array3::zeros((480, 640, 3)),
+            "test".into(),
+            Arc::new(HashMap::from([(0, "barcode".to_string())])),
+            ultralytics_inference::Speed::default(),
+            (640, 640),
+        )
+    }
+
+    #[test]
+    fn obb_results_include_oriented_corners() {
+        let mut result = inference_result();
+        result.obb = Some(ultralytics_inference::Obb::new(
+            ndarray::array![[
+                100.0,
+                100.0,
+                80.0,
+                40.0,
+                std::f32::consts::FRAC_PI_2,
+                0.9,
+                0.0
+            ]],
+            (480, 640),
+        ));
+
+        let detections = result_detections(&result, [10.0, 20.0], 640, 480);
+        assert_eq!(detections.len(), 1);
+        let detection = &detections[0];
+        assert!((detection.x - 90.0).abs() < 0.001);
+        assert!((detection.y - 80.0).abs() < 0.001);
+        assert!((detection.width - 40.0).abs() < 0.001);
+        assert!((detection.height - 80.0).abs() < 0.001);
+        let corners = detection.corners.expect("OBB 必须保留四角点");
+        let expected = [[90.0, 160.0], [130.0, 160.0], [130.0, 80.0], [90.0, 80.0]];
+        for (actual, expected) in corners.iter().zip(expected) {
+            assert!((actual[0] - expected[0]).abs() < 0.001);
+            assert!((actual[1] - expected[1]).abs() < 0.001);
+        }
+        assert_eq!(detection.confidence, 0.9);
+        assert_eq!(detection.class_name, "barcode");
+    }
+
+    #[test]
+    fn regular_box_results_remain_supported() {
+        let mut result = inference_result();
+        result.boxes = Some(ultralytics_inference::Boxes::new(
+            ndarray::array![[10.0, 20.0, 110.0, 120.0, 0.8, 0.0]],
+            (480, 640),
+        ));
+
+        let detections = result_detections(&result, [0.0, 0.0], 640, 480);
+        assert_eq!(detections.len(), 1);
+        assert_eq!(detections[0].x, 10.0);
+        assert_eq!(detections[0].y, 20.0);
+        assert_eq!(detections[0].width, 100.0);
+        assert_eq!(detections[0].height, 100.0);
+        assert_eq!(detections[0].corners, None);
+    }
 
     #[test]
     fn scan_window_detection_maps_back_to_full_frame() {

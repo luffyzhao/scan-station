@@ -48,6 +48,8 @@ export interface BarcodeDetection {
   y: number;
   width: number;
   height: number;
+  /** OBB 四角点（沿边界排序）；普通 Detect/Pose 不提供。 */
+  corners?: [number, number][] | null;
   confidence: number;
   classId: number;
   className: string;

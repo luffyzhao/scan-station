@@ -67,6 +67,9 @@ pub struct BarcodeDetection {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    /// OBB 四角点（原图坐标，沿边界排序）；普通 Detect/Pose 为 None。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corners: Option<[[f32; 2]; 4]>,
     pub confidence: f32,
     pub class_id: usize,
     pub class_name: String,
@@ -101,6 +104,7 @@ impl BarcodeDetection {
             y: y1,
             width: x2 - x1,
             height: y2 - y1,
+            corners: None,
             confidence,
             class_id,
             class_name,
@@ -111,6 +115,44 @@ impl BarcodeDetection {
             duplicate: false,
             stale: false,
         }
+    }
+
+    /// 从 OBB 四角点构造检测结果；外接框继续供 Track 关联和 ROI 解码使用。
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_corners(
+        mut corners: [[f32; 2]; 4],
+        confidence: f32,
+        class_id: usize,
+        class_name: String,
+        frame_width: u32,
+        frame_height: u32,
+    ) -> Self {
+        for point in &mut corners {
+            point[0] = clamp_coordinate(point[0], frame_width as f32);
+            point[1] = clamp_coordinate(point[1], frame_height as f32);
+        }
+        let min = |axis: usize| {
+            corners
+                .iter()
+                .map(|point| point[axis])
+                .fold(f32::INFINITY, f32::min)
+        };
+        let max = |axis: usize| {
+            corners
+                .iter()
+                .map(|point| point[axis])
+                .fold(f32::NEG_INFINITY, f32::max)
+        };
+        let mut detection = Self::from_xyxy(
+            [min(0), min(1), max(0), max(1)],
+            confidence,
+            class_id,
+            class_name,
+            frame_width,
+            frame_height,
+        );
+        detection.corners = Some(corners);
+        detection
     }
 }
 

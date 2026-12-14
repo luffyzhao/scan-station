@@ -32,6 +32,9 @@ ultralytics-inference = { version = "0.0.68", default-features = false }
 imageproc = { version = "0.27", default-features = false }
 zedbar = { version = "0.7.0", default-features = false, features = ["image", "ean", "code128", "code39", "code93", "codabar", "databar", "i25"] }
 
+[dev-dependencies]
+ndarray = "0.17"
+
 
 # ffmpeg-sys/bindgen 在 Windows 的未优化构建脚本中可能栈溢出。
 [profile.dev.build-override]

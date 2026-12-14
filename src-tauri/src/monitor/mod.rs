@@ -1,5 +1,7 @@
 mod decoder;
+mod perspective;
 mod rectify;
+mod rotation;
 mod tracker;
 mod types;
 mod worker;

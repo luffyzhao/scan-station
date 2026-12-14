@@ -28,6 +28,10 @@ const stateText = computed(() => {
   return "待上传";
 });
 
+function polygonPoints(detection: BarcodeDetection): string {
+  return detection.corners?.map(([x, y]) => `${x},${y}`).join(" ") ?? "";
+}
+
 function onFileChange(event: Event) {
   const input = event.target as HTMLInputElement;
   const file = input.files?.[0];
@@ -54,7 +58,13 @@ function onFileChange(event: Event) {
         aria-hidden="true"
       >
         <g v-for="(detection, index) in detections" :key="index">
+          <polygon
+            v-if="detection.corners?.length === 4"
+            :class="detection.text ? 'app-image-box' : 'app-image-box is-failed'"
+            :points="polygonPoints(detection)"
+          />
           <rect
+            v-else
             :class="detection.text ? 'app-image-box' : 'app-image-box is-failed'"
             :x="detection.x"
             :y="detection.y"

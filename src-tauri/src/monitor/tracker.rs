@@ -78,7 +78,12 @@ pub fn intersection_over_union(left: &BarcodeDetection, right: &BarcodeDetection
 pub fn track_roi(track: &Track, frame_width: u32, frame_height: u32) -> (u32, u32, u32, u32) {
     let (base, padding_ratio) = match (track.roi_level, track.tight_bounds) {
         (0, Some(bounds)) => (
-            [bounds[0], bounds[1], bounds[2] - bounds[0], bounds[3] - bounds[1]],
+            [
+                bounds[0],
+                bounds[1],
+                bounds[2] - bounds[0],
+                bounds[3] - bounds[1],
+            ],
             TIGHT_MARGIN_RATIO,
         ),
         (0, None) => (
@@ -116,8 +121,12 @@ pub fn track_roi(track: &Track, frame_width: u32, frame_height: u32) -> (u32, u3
     let frame_height = frame_height as f32;
     let x1 = (base[0] - padding_x).floor().clamp(0.0, frame_width);
     let y1 = (base[1] - padding_y).floor().clamp(0.0, frame_height);
-    let x2 = (base[0] + base[2] + padding_x).ceil().clamp(x1, frame_width);
-    let y2 = (base[1] + base[3] + padding_y).ceil().clamp(y1, frame_height);
+    let x2 = (base[0] + base[2] + padding_x)
+        .ceil()
+        .clamp(x1, frame_width);
+    let y2 = (base[1] + base[3] + padding_y)
+        .ceil()
+        .clamp(y1, frame_height);
     (
         x1 as u32,
         y1 as u32,
@@ -139,7 +148,7 @@ pub fn track_decode(
     track.age = track.age.saturating_add(1);
     let roi = track_roi(track, frame.width, frame.height);
     let decode_started = Instant::now();
-    match decoder.decode_roi(frame, roi, track.id) {
+    match decoder.decode_roi_with_debug_corners(frame, roi, track.id, track.detection.corners) {
         Ok(decoded) => {
             track.fail_streak = 0;
             track.roi_level = 0;
@@ -150,9 +159,10 @@ pub fn track_decode(
                 track.tight_bounds = decoded.bounds;
             }
             let duplicate = deduplicator.is_duplicate(track.id, &decoded, now);
-            // 开发调试：每次新识别保存一张 zedbar 实际解码图；1 秒去重窗口内的重复识别不重复落盘。
+            // 开发调试：每次新识别保存一张 YOLO 框处的原帧彩色截图；
+            // 1 秒去重窗口内的重复识别不重复落盘。
             if !duplicate {
-                decoder.save_debug_roi(track.id, &decoded);
+                decoder.save_debug_roi(frame, roi, track.id, &decoded, track.detection.corners);
             }
             track.detection.duplicate = duplicate;
             track.detection.text = Some(decoded.text);
@@ -250,8 +260,20 @@ mod tests {
         let mut good = Track::new(1, detection([8.0, 8.0, 208.0, 104.0], 256, 128));
         let mut bad = Track::new(2, detection([216.0, 32.0, 248.0, 96.0], 256, 128));
 
-        track_decode(&mut decoder, &frame, &mut good, &mut deduplicator, Instant::now());
-        track_decode(&mut decoder, &frame, &mut bad, &mut deduplicator, Instant::now());
+        track_decode(
+            &mut decoder,
+            &frame,
+            &mut good,
+            &mut deduplicator,
+            Instant::now(),
+        );
+        track_decode(
+            &mut decoder,
+            &frame,
+            &mut bad,
+            &mut deduplicator,
+            Instant::now(),
+        );
 
         // 好的 Track 正常解码，坏的 Track 失败但互不影响。
         assert_eq!(good.detection.text.as_deref(), Some("12345670"));
@@ -274,10 +296,22 @@ mod tests {
         let mut track = Track::new(1, detection([16.0, 16.0, 112.0, 112.0], 128, 128));
         track.detection.text = Some("OLD-TEXT".into());
 
-        track_decode(&mut decoder, &frame, &mut track, &mut deduplicator, Instant::now());
+        track_decode(
+            &mut decoder,
+            &frame,
+            &mut track,
+            &mut deduplicator,
+            Instant::now(),
+        );
         assert!(!track.wants_relocate());
         assert!(lost_reason(&track).is_none());
-        track_decode(&mut decoder, &frame, &mut track, &mut deduplicator, Instant::now());
+        track_decode(
+            &mut decoder,
+            &frame,
+            &mut track,
+            &mut deduplicator,
+            Instant::now(),
+        );
         // 连续 2 次失败：只请求 YOLO 重定位，不删 Track；保留旧文本并标记 stale。
         assert!(track.wants_relocate());
         assert!(lost_reason(&track).is_none());
@@ -293,7 +327,13 @@ mod tests {
         let mut track = Track::new(1, detection([8.0, 8.0, 208.0, 104.0], 256, 128));
 
         let cold_roi = track_roi(&track, frame.width, frame.height);
-        track_decode(&mut decoder, &frame, &mut track, &mut deduplicator, Instant::now());
+        track_decode(
+            &mut decoder,
+            &frame,
+            &mut track,
+            &mut deduplicator,
+            Instant::now(),
+        );
         assert!(track.tight_bounds.is_some());
         let tight_roi = track_roi(&track, frame.width, frame.height);
         // 成功收紧：横向 10% 静区 + 纵向 4% 仍小于冷启动 15% 外扩的 ROI。
@@ -302,7 +342,13 @@ mod tests {
 
         // 失败一次后 ROI 放大到 30%。
         let blank = frame_from_rgb(RgbImage::from_pixel(256, 128, image::Rgb([255, 255, 255])));
-        track_decode(&mut decoder, &blank, &mut track, &mut deduplicator, Instant::now());
+        track_decode(
+            &mut decoder,
+            &blank,
+            &mut track,
+            &mut deduplicator,
+            Instant::now(),
+        );
         let retry_roi = track_roi(&track, blank.width, blank.height);
         assert!(retry_roi.2 >= tight_roi.2);
     }

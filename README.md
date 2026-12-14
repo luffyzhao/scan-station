@@ -25,7 +25,7 @@ camera-pipeline worker
 
 ## 条码监听
 
-监听使用 `ultralytics-inference` 和独立 YOLO 推理线程。将条码检测模型放到 `models/barcode-yolo.onnx`，也可以在页面中修改路径。相对路径会从项目根目录、`models`、`src-tauri` 查找，自定义模型建议使用完整路径。模型需要是 Ultralytics 导出的目标检测 ONNX：
+监听使用 `ultralytics-inference` 和独立 YOLO 推理线程。将条码检测模型放到 `models/barcode-yolo.onnx`，也可以在页面中修改路径。相对路径会从项目根目录、`models`、`src-tauri` 查找，自定义模型建议使用完整路径。模型训练与导出可使用 [Ultralytics Platform](https://platform.ultralytics.com/)，模型需要是 Ultralytics 导出的目标检测 ONNX：
 
 ```bash
 yolo export model=your-barcode-model.pt format=onnx

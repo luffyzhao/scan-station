@@ -234,6 +234,31 @@ fn warp_affine(input: &RgbaImage, mut matrix: [f64; 6], angle_deg: f64) -> RgbaI
     })
 }
 
+/// 沿 OBB 自身的两条轴向四边各外扩 padding 像素，保持旋转角不变。
+pub fn expand_obb(corners: [[f32; 2]; 4], padding: f32) -> Option<[[f32; 2]; 4]> {
+    if !padding.is_finite()
+        || padding < 0.0
+        || !corners.iter().flatten().all(|value| value.is_finite())
+    {
+        return None;
+    }
+    let edge_x = [corners[1][0] - corners[2][0], corners[1][1] - corners[2][1]];
+    let edge_y = [corners[3][0] - corners[2][0], corners[3][1] - corners[2][1]];
+    let width = edge_x[0].hypot(edge_x[1]);
+    let height = edge_y[0].hypot(edge_y[1]);
+    if width < 1.0 || height < 1.0 {
+        return None;
+    }
+    let ux = [edge_x[0] / width * padding, edge_x[1] / width * padding];
+    let uy = [edge_y[0] / height * padding, edge_y[1] / height * padding];
+    Some([
+        [corners[0][0] + ux[0] + uy[0], corners[0][1] + ux[1] + uy[1]],
+        [corners[1][0] + ux[0] - uy[0], corners[1][1] + ux[1] - uy[1]],
+        [corners[2][0] - ux[0] - uy[0], corners[2][1] - ux[1] - uy[1]],
+        [corners[3][0] - ux[0] + uy[0], corners[3][1] - ux[1] + uy[1]],
+    ])
+}
+
 /// 按 Ultralytics OBB 四角点裁剪并拉直图像。
 /// 角点顺序为右下、右上、左上、左下；输出长宽分别沿原 OBB 的 w/h 边。
 /// 仅用于调试图片展示，实际解码 ROI 仍需保留一维码静区。
@@ -496,6 +521,16 @@ mod tests {
         let output = crop_obb(&input, corners).expect("有效 OBB 应可裁剪");
         assert_eq!(output.dimensions(), (20, 10));
         assert_eq!(output.get_pixel(10, 5).0, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn expands_obb_by_ten_pixels_on_each_side() {
+        let corners = [[30.0, 20.0], [30.0, 10.0], [10.0, 10.0], [10.0, 20.0]];
+        let expanded = expand_obb(corners, 10.0).unwrap();
+        assert_eq!(
+            expanded,
+            [[40.0, 30.0], [40.0, 0.0], [0.0, 0.0], [0.0, 30.0]]
+        );
     }
 
     #[test]

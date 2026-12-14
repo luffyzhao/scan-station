@@ -1,5 +1,5 @@
 use super::rectify::{RectifyInfo, RectifyOptions, rectify_with_info};
-use super::rotation::crop_obb;
+use super::rotation::{crop_obb, expand_obb};
 use super::types::RgbFrame;
 use image::imageops::{FilterType, resize};
 use image::{GrayImage, RgbImage};
@@ -25,6 +25,8 @@ const MAX_SCALE: u32 = 4;
 const BLUR_GRADIENT_THRESHOLD: f32 = 3.0;
 /// 小于该倾角（度）不做旋正：零角度时 rectify 仍会剥边/裁内容，纯属无谓损伤。
 const DESKEW_MIN_ANGLE_DEG: f32 = 0.3;
+/// OBB 调试截图沿四个方向各外扩的原图像素数。
+const DEBUG_OBB_PADDING_PX: f32 = 10.0;
 const DUPLICATE_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -421,7 +423,7 @@ impl RoiDecoder {
         self.write_debug_crop(frame, roi, format!("t{track_id}_FAIL-{tag}"), corners);
     }
 
-    /// 从原帧截 RGB 彩色图落盘；有 OBB 角点时进一步旋转裁剪。
+    /// 从原帧截 RGB 彩色图落盘；OBB 四角先外扩 10px，再旋转裁剪。
     fn write_debug_crop(
         &mut self,
         frame: &RgbFrame,
@@ -432,6 +434,8 @@ impl RoiDecoder {
         let Some(dir) = &self.debug_dir else {
             return;
         };
+        let corners =
+            corners.map(|corners| expand_obb(corners, DEBUG_OBB_PADDING_PX).unwrap_or(corners));
         let (x, y, width, height) = if let Some(corners) = corners {
             // 保存图只服从 OBB，不复用可能已收紧或外扩的解码 ROI。
             let min = |axis: usize| {
@@ -886,7 +890,7 @@ mod tests {
         let frame = frame_from_rgb(rgb);
         let mut decoder = RoiDecoder::for_test();
         decoder.debug_dir = Some(dir.clone());
-        // Ultralytics 角点顺序：右下、右上、左上、左下；目标区域为 20×10。
+        // 原 OBB 为 20×10，四边各外扩 10px 后应保存为 40×30。
         let corners = [[30.0, 20.0], [30.0, 10.0], [10.0, 10.0], [10.0, 20.0]];
         assert!(
             decoder
@@ -900,8 +904,8 @@ mod tests {
             .collect();
         assert_eq!(files.len(), 1);
         let saved = image::open(&files[0]).unwrap();
-        assert_eq!(saved.width(), 20);
-        assert_eq!(saved.height(), 10);
+        assert_eq!(saved.width(), 40);
+        assert_eq!(saved.height(), 30);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

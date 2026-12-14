@@ -9,10 +9,13 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, select};
 use ffmpeg_next::format::Pixel;
 use ffmpeg_next::frame;
-use ffmpeg_next::software::scaling::{context::Context as ScalingContext, flag::Flags as ScalingFlags};
+use ffmpeg_next::software::scaling::{
+    context::Context as ScalingContext, flag::Flags as ScalingFlags,
+};
 use image::codecs::jpeg::JpegEncoder;
 use image::{Rgb, RgbImage};
-use imageproc::drawing::draw_hollow_rect_mut;
+use imageproc::drawing::{draw_hollow_polygon_mut, draw_hollow_rect_mut};
+use imageproc::point::Point;
 use imageproc::rect::Rect;
 use nokhwa::Buffer;
 use nokhwa::CallbackCamera;
@@ -463,7 +466,9 @@ fn run_worker(
                 // 队列满说明编码持续跟不上，计为丢弃；编码线程内的错误由它自行收尾上报。
                 let encode_started = Instant::now();
                 if recording_shared.recording.load(Ordering::Relaxed)
-                    && encoder_frame_tx.try_send(Arc::from(rgb.as_slice())).is_err()
+                    && encoder_frame_tx
+                        .try_send(Arc::from(rgb.as_slice()))
+                        .is_err()
                 {
                     dropped_frames.fetch_add(1, Ordering::Relaxed);
                 }
@@ -691,6 +696,32 @@ fn set_frame_error(status: &SharedStatus, recording: bool, error: String) {
     }
 }
 
+/// 实时预览是后端绘制的 JPEG：OBB 必须在这里按四角点画多边形，
+/// 普通 Detect/Pose 才回退为轴对齐矩形。
+fn draw_detection_outline(preview: &mut RgbImage, detection: &BarcodeDetection, scale: f32) {
+    if detection.width < 1.0 || detection.height < 1.0 {
+        return;
+    }
+    let color = Rgb([255, 59, 48]);
+    if let Some(corners) = detection.corners {
+        let points = corners.map(|point| Point::new(point[0] * scale, point[1] * scale));
+        draw_hollow_polygon_mut(preview, &points, color);
+    } else {
+        draw_hollow_rect_mut(
+            preview,
+            Rect::at(
+                (detection.x * scale).round() as i32,
+                (detection.y * scale).round() as i32,
+            )
+            .of_size(
+                ((detection.width * scale).round() as u32).max(1),
+                ((detection.height * scale).round() as u32).max(1),
+            ),
+            color,
+        );
+    }
+}
+
 fn emit_preview(
     app: &AppHandle,
     rgb: &[u8],
@@ -716,25 +747,10 @@ fn emit_preview(
             }
         }
     } else {
-        RgbImage::from_raw(width, height, rgb.to_vec())
-            .expect("RGB 预览缓冲区大小必须匹配分辨率")
+        RgbImage::from_raw(width, height, rgb.to_vec()).expect("RGB 预览缓冲区大小必须匹配分辨率")
     };
     for detection in detections {
-        if detection.width < 1.0 || detection.height < 1.0 {
-            continue;
-        }
-        draw_hollow_rect_mut(
-            &mut preview,
-            Rect::at(
-                (detection.x * scale).round() as i32,
-                (detection.y * scale).round() as i32,
-            )
-            .of_size(
-                ((detection.width * scale).round() as u32).max(1),
-                ((detection.height * scale).round() as u32).max(1),
-            ),
-            Rgb([255, 59, 48]),
-        );
+        draw_detection_outline(&mut preview, detection, scale);
     }
     let mut jpeg = Vec::with_capacity(preview_width as usize * preview_height as usize / 2);
     let mut encoder = JpegEncoder::new_with_quality(&mut jpeg, 72);
@@ -844,6 +860,24 @@ fn now_millis() -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_draws_obb_as_polygon() {
+        let detection = BarcodeDetection::from_corners(
+            [[50.0, 80.0], [80.0, 50.0], [50.0, 20.0], [20.0, 50.0]],
+            0.9,
+            0,
+            "barcode".into(),
+            100,
+            100,
+        );
+        let mut preview = RgbImage::from_pixel(50, 50, Rgb([255, 255, 255]));
+        draw_detection_outline(&mut preview, &detection, 0.5);
+
+        assert_eq!(preview.get_pixel(25, 10).0, [255, 59, 48]);
+        assert_eq!(preview.get_pixel(10, 10).0, [255, 255, 255]);
+        assert_eq!(preview.get_pixel(25, 25).0, [255, 255, 255]);
+    }
 
     #[test]
     fn bench_nv12_decode_and_preview_cost() {

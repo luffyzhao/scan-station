@@ -67,28 +67,22 @@ export interface RecordingResult {
   durationMs: number;
 }
 
+/** 静态图片一次性扫描结果（上传图片 → YOLO 全图检测 → ROI 解码）。 */
+export interface ImageScanResult {
+  /** 解码后的图片真实宽高，用于检测框叠加层定位。 */
+  width: number;
+  height: number;
+  /** 单次 YOLO 全图推理耗时。 */
+  inferenceMs: number;
+  detections: BarcodeDetection[];
+}
+
 export interface CameraPreview {
   jpegBase64: string;
   width: number;
   height: number;
   capturedAtMs: number;
 }
-
-/** 识别区（扫码子窗口），坐标为 0~1 相对比例，适配任意分辨率。 */
-export interface ScanWindow {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
-/** 识别区默认值：居中、占画面一半。 */
-export const DEFAULT_SCAN_WINDOW: ScanWindow = {
-  x: 0.25,
-  y: 0.25,
-  width: 0.5,
-  height: 0.5,
-};
 
 export type Operation =
   | ""

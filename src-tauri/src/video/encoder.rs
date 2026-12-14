@@ -9,6 +9,49 @@ use ffmpeg_next as ffmpeg;
 use thiserror::Error;
 
 static FFMPEG_INIT: OnceLock<Result<(), String>> = OnceLock::new();
+// nvenc/qsv 的 open 探测在无对应 GPU 时可耗时数百毫秒到秒级，每进程只探测一次。
+static PROBED_CANDIDATE: OnceLock<&'static EncoderCandidate> = OnceLock::new();
+
+/// H.264 编码候选：参数差异（像素格式、质量旋钮）随编码器而定。
+struct EncoderCandidate {
+    name: &'static str,
+    pixel_format: format::Pixel,
+    options: &'static [(&'static str, &'static str)],
+}
+
+// 录制在 worker 线程上同步编码，libx264 软编 1080p 每帧约 10-30ms。
+// 优先尝试硬件编码器（NVIDIA nvenc / Intel qsv），open 失败（无对应 GPU/驱动）时逐级回退。
+const ENCODER_CANDIDATES: &[EncoderCandidate] = &[
+    EncoderCandidate {
+        name: "h264_nvenc",
+        pixel_format: format::Pixel::YUV420P,
+        options: &[
+            ("preset", "p4"),
+            ("tune", "ll"),
+            ("rc", "constqp"),
+            ("qp", "23"),
+        ],
+    },
+    EncoderCandidate {
+        name: "h264_qsv",
+        // qsv 的系统内存输入路径只接受 NV12。
+        pixel_format: format::Pixel::NV12,
+        options: &[
+            ("preset", "veryfast"),
+            ("look_ahead", "0"),
+            ("global_quality", "23"),
+        ],
+    },
+    EncoderCandidate {
+        name: "libx264",
+        pixel_format: format::Pixel::YUV420P,
+        options: &[
+            ("preset", "veryfast"),
+            ("tune", "zerolatency"),
+            ("crf", "23"),
+        ],
+    },
+];
 
 #[derive(Debug, Clone)]
 pub struct EncoderConfig {
@@ -30,7 +73,7 @@ pub enum EncoderError {
         #[source]
         source: io::Error,
     },
-    #[error("libx264 encoder is unavailable in the linked FFmpeg build")]
+    #[error("no usable H.264 encoder (h264_nvenc / h264_qsv / libx264 all unavailable)")]
     EncoderUnavailable,
     #[error("invalid RGB24 frame length: expected {expected} bytes, got {actual}")]
     InvalidFrameLength { expected: usize, actual: usize },
@@ -41,6 +84,16 @@ pub enum EncoderError {
 pub trait VideoEncoder {
     fn write_rgb24(&mut self, frame: &[u8]) -> Result<(), EncoderError>;
     fn finish(self: Box<Self>) -> Result<(), EncoderError>;
+}
+
+fn ensure_ffmpeg_init() -> Result<(), String> {
+    FFMPEG_INIT
+        .get_or_init(|| {
+            ffmpeg::init().map_err(|error| error.to_string())?;
+            ffmpeg::log::set_level(ffmpeg::log::Level::Error);
+            Ok(())
+        })
+        .clone()
 }
 
 pub struct FfmpegEncoder {
@@ -59,14 +112,7 @@ pub struct FfmpegEncoder {
 impl FfmpegEncoder {
     pub fn new(config: EncoderConfig) -> Result<Self, EncoderError> {
         let frame_len = validate_config(&config)?;
-        FFMPEG_INIT
-            .get_or_init(|| {
-                ffmpeg::init().map_err(|error| error.to_string())?;
-                ffmpeg::log::set_level(ffmpeg::log::Level::Error);
-                Ok(())
-            })
-            .clone()
-            .map_err(EncoderError::Initialization)?;
+        ensure_ffmpeg_init().map_err(EncoderError::Initialization)?;
 
         if let Some(parent) = config
             .output
@@ -80,36 +126,38 @@ impl FfmpegEncoder {
         }
 
         let mut output = format::output(&config.output)?;
-        let codec =
-            ffmpeg::encoder::find_by_name("libx264").ok_or(EncoderError::EncoderUnavailable)?;
         let global_header = output
             .format()
             .flags()
             .contains(format::Flags::GLOBAL_HEADER);
         let input_time_base = Rational(1, config.fps as i32);
+
+        // 优先使用预热探测到的候选，失败（如运行中 GPU 掉线）再走完整探测链。
+        let probed = detect_candidate();
+        let mut opened = None;
+        for candidate in std::iter::once(probed).chain(
+            ENCODER_CANDIDATES
+                .iter()
+                .filter(|candidate| !std::ptr::eq(*candidate, probed)),
+        ) {
+            match open_candidate(candidate, &config, input_time_base, global_header) {
+                Ok((codec, encoder)) => {
+                    eprintln!("录制编码器：{}", candidate.name);
+                    opened = Some((candidate, codec, encoder));
+                    break;
+                }
+                Err(error) => {
+                    eprintln!("H.264 编码器 {} 不可用：{error}", candidate.name);
+                }
+            }
+        }
+        let Some((candidate, codec, encoder)) = opened else {
+            return Err(EncoderError::EncoderUnavailable);
+        };
+
         let mut stream = output.add_stream(codec)?;
         let stream_index = stream.index();
         stream.set_time_base(input_time_base);
-
-        let mut encoder = codec::context::Context::new_with_codec(codec)
-            .encoder()
-            .video()?;
-        encoder.set_width(config.width);
-        encoder.set_height(config.height);
-        encoder.set_format(format::Pixel::YUV420P);
-        encoder.set_time_base(input_time_base);
-        encoder.set_frame_rate(Some(Rational(config.fps as i32, 1)));
-        encoder.set_max_b_frames(0);
-        encoder.set_gop(config.fps.saturating_mul(2));
-        if global_header {
-            encoder.set_flags(codec::Flags::GLOBAL_HEADER);
-        }
-
-        let mut options = Dictionary::new();
-        options.set("preset", "veryfast");
-        options.set("tune", "zerolatency");
-        options.set("crf", "23");
-        let encoder = encoder.open_with(options)?;
         stream.set_parameters(&encoder);
         drop(stream);
 
@@ -124,7 +172,7 @@ impl FfmpegEncoder {
             format::Pixel::RGB24,
             config.width,
             config.height,
-            format::Pixel::YUV420P,
+            candidate.pixel_format,
             config.width,
             config.height,
             ScalingFlags::BILINEAR,
@@ -193,6 +241,66 @@ impl VideoEncoder for FfmpegEncoder {
     }
 }
 
+/// 提前探测可用的 H.264 编码器（在打开摄像头时后台调用），
+/// 避免点击"开始录制"时才探测，阻塞 worker 造成一批丢帧。
+pub fn warm_encoder_cache() {
+    detect_candidate();
+}
+
+/// 找到 FFmpeg 构建里存在 ≠ 硬件可用，必须真正 open 一次来探测。
+/// 用小分辨率（128x128）只验证编码器上下文能否打开，不创建输出文件。
+fn detect_candidate() -> &'static EncoderCandidate {
+    PROBED_CANDIDATE.get_or_init(|| {
+        if ensure_ffmpeg_init().is_err() {
+            return &ENCODER_CANDIDATES[ENCODER_CANDIDATES.len() - 1];
+        }
+        let config = EncoderConfig {
+            width: 128,
+            height: 128,
+            fps: 30,
+            output: PathBuf::new(),
+        };
+        for candidate in ENCODER_CANDIDATES {
+            if open_candidate(candidate, &config, Rational(1, 30), false).is_ok() {
+                eprintln!("H.264 编码器探测结果：{}", candidate.name);
+                return candidate;
+            }
+        }
+        // 全失败时退回 libx264，让真正的初始化走完整探测链并报出准确错误。
+        &ENCODER_CANDIDATES[ENCODER_CANDIDATES.len() - 1]
+    })
+}
+
+fn open_candidate(
+    candidate: &EncoderCandidate,
+    config: &EncoderConfig,
+    input_time_base: Rational,
+    global_header: bool,
+) -> Result<(ffmpeg::Codec, codec::encoder::Video), EncoderError> {
+    let codec =
+        ffmpeg::encoder::find_by_name(candidate.name).ok_or(ffmpeg::Error::EncoderNotFound)?;
+    let mut encoder = codec::context::Context::new_with_codec(codec)
+        .encoder()
+        .video()?;
+    encoder.set_width(config.width);
+    encoder.set_height(config.height);
+    encoder.set_format(candidate.pixel_format);
+    encoder.set_time_base(input_time_base);
+    encoder.set_frame_rate(Some(Rational(config.fps as i32, 1)));
+    encoder.set_max_b_frames(0);
+    encoder.set_gop(config.fps.saturating_mul(2));
+    if global_header {
+        encoder.set_flags(codec::Flags::GLOBAL_HEADER);
+    }
+
+    let mut options = Dictionary::new();
+    for (key, value) in candidate.options {
+        options.set(key, value);
+    }
+    let encoder = encoder.open_with(options)?;
+    Ok((codec, encoder))
+}
+
 fn validate_config(config: &EncoderConfig) -> Result<usize, EncoderError> {
     if config.width == 0 || config.height == 0 {
         return Err(EncoderError::InvalidConfig(
@@ -233,8 +341,9 @@ mod tests {
 
     fn config() -> EncoderConfig {
         EncoderConfig {
-            width: 64,
-            height: 64,
+            // 128x128：探测缓存可能选中硬编，部分硬编不接受 64x64 这样的小分辨率。
+            width: 128,
+            height: 128,
             fps: 30,
             output: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("target/test-output/synthetic.mp4"),
@@ -243,7 +352,7 @@ mod tests {
 
     #[test]
     fn computes_rgb24_frame_length() {
-        assert_eq!(expected_frame_len(&config()), Some(64 * 64 * 3));
+        assert_eq!(expected_frame_len(&config()), Some(128 * 128 * 3));
     }
 
     #[test]

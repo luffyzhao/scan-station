@@ -2,12 +2,12 @@ use super::decoder::{
     COLD_PADDING_RATIO, QUIET_ZONE_RATIO, RETRY_PADDING_RATIO, RoiDecoder, TIGHT_MARGIN_RATIO,
     TextDeduplicator,
 };
-use super::types::{BarcodeDetection, RgbFrame, ScanWindow};
+use super::types::{BarcodeDetection, RgbFrame};
 use std::time::Instant;
 
 /// YOLO 轮连续未命中达到该次数，判定目标已消失（删除 Track 只看 YOLO 关联）。
 pub const DROP_MISS_STREAK: u32 = 3;
-/// 中心点连续位于 scan_window 外达到该次数，判定目标已离开识别区。
+/// 中心点连续位于识别区外达到该次数，判定目标已离开识别区。
 pub const DROP_WINDOW_STREAK: u32 = 3;
 /// 连续解码失败达到该次数，置"需要 YOLO 重定位"请求（不删 Track：
 /// 画面糊、静区不够、角度斜都是解码问题，不代表条码消失）。
@@ -28,7 +28,7 @@ pub struct Track {
     pub fail_streak: u32,
     /// YOLO 轮连续未命中次数：达到 DROP_MISS_STREAK 才删除。
     pub miss_streak: u32,
-    /// 中心点连续越出 scan_window 次数：达到 DROP_WINDOW_STREAK 才删除。
+    /// 中心点连续越出识别区次数：达到 DROP_WINDOW_STREAK 才删除。
     pub window_out_streak: u32,
     pub age: u64,
 }
@@ -150,9 +150,9 @@ pub fn track_decode(
                 track.tight_bounds = decoded.bounds;
             }
             let duplicate = deduplicator.is_duplicate(track.id, &decoded, now);
-            // 开发调试：每次新识别保存一张 ROI 图；1 秒去重窗口内的重复识别不重复落盘。
+            // 开发调试：每次新识别保存一张 zedbar 实际解码图；1 秒去重窗口内的重复识别不重复落盘。
             if !duplicate {
-                decoder.save_debug_roi(frame, roi, track.id, &decoded);
+                decoder.save_debug_roi(track.id, &decoded);
             }
             track.detection.duplicate = duplicate;
             track.detection.text = Some(decoded.text);
@@ -172,13 +172,12 @@ pub fn track_decode(
     track.detection.decode_latency_ms = Some(decode_started.elapsed().as_millis() as u64);
 }
 
-/// 越窗计数：中心点在 scan_window 外才累计，回到窗内清零。
-pub fn update_window_streak(track: &mut Track, scan_window: Option<ScanWindow>, frame: &RgbFrame) {
-    let Some(window) = scan_window else {
+/// 越窗计数：中心点在识别区（帧像素坐标 (x, y, width, height)）外才累计，回到窗内清零。
+pub fn update_window_streak(track: &mut Track, window: Option<(u32, u32, u32, u32)>) {
+    let Some((x, y, width, height)) = window else {
         track.window_out_streak = 0;
         return;
     };
-    let (x, y, width, height) = window.resolve(frame.width, frame.height);
     let center_x = track.detection.x + track.detection.width / 2.0;
     let center_y = track.detection.y + track.detection.height / 2.0;
     let inside = center_x >= x as f32
@@ -310,28 +309,23 @@ mod tests {
 
     #[test]
     fn leaving_scan_window_three_times_drops_track() {
-        let frame = frame_from_rgb(RgbImage::new(200, 200));
-        let window = ScanWindow {
-            x: 0.0,
-            y: 0.0,
-            width: 0.5,
-            height: 1.0,
-        };
+        // 200×200 帧的左半识别区（像素坐标）。
+        let window = Some((0, 0, 100, 200));
         let mut track = Track::new(1, detection([150.0, 50.0, 190.0, 90.0], 200, 200));
         // 越窗一两次不删，连续第三次才删。
-        update_window_streak(&mut track, Some(window), &frame);
-        update_window_streak(&mut track, Some(window), &frame);
+        update_window_streak(&mut track, window);
+        update_window_streak(&mut track, window);
         assert!(lost_reason(&track).is_none());
-        update_window_streak(&mut track, Some(window), &frame);
+        update_window_streak(&mut track, window);
         assert_eq!(lost_reason(&track), Some("out_of_window"));
 
-        // 回到窗内计数清零；无窗口配置时不计越窗。
+        // 回到窗内计数清零；整幅送检（无识别区）时不计越窗。
         let mut track = Track::new(1, detection([150.0, 50.0, 190.0, 90.0], 200, 200));
         track.detection.x = 10.0;
-        update_window_streak(&mut track, Some(window), &frame);
+        update_window_streak(&mut track, window);
         assert_eq!(track.window_out_streak, 0);
         track.detection.x = 150.0;
-        update_window_streak(&mut track, None, &frame);
+        update_window_streak(&mut track, None);
         assert_eq!(track.window_out_streak, 0);
         assert!(lost_reason(&track).is_none());
     }

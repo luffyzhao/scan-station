@@ -3,10 +3,13 @@ use super::types::{CameraState, CameraStatus, OpenCameraRequest, PreviewEvent, R
 use crate::monitor::{
     BarcodeDetection, MonitorRequest, MonitorStatus, MonitorWorker, SharedMonitorStatus,
 };
-use crate::video::{EncoderConfig, FfmpegEncoder, VideoEncoder};
+use crate::video::{EncoderConfig, FfmpegEncoder, VideoEncoder, warm_encoder_cache};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, select};
+use ffmpeg_next::format::Pixel;
+use ffmpeg_next::frame;
+use ffmpeg_next::software::scaling::{context::Context as ScalingContext, flag::Flags as ScalingFlags};
 use image::codecs::jpeg::JpegEncoder;
 use image::{Rgb, RgbImage};
 use imageproc::drawing::draw_hollow_rect_mut;
@@ -16,26 +19,23 @@ use nokhwa::CallbackCamera;
 use nokhwa::pixel_format::RgbFormat;
 use nokhwa::utils::CameraIndex;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
 const FRAME_QUEUE_SIZE: usize = 4;
-const PREVIEW_INTERVAL: Duration = Duration::from_millis(125);
+// 编码线程的帧缓冲：吸收软编（libx264 1080p 约 10-30ms/帧）的抖动，8 帧约 267ms。
+const ENCODER_QUEUE_SIZE: usize = 8;
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(200);
+// HUD 预览缩到 640 宽：像素量约为 1080p 的 1/9，JPEG + base64 的开销同比例下降。
+const PREVIEW_MAX_WIDTH: u32 = 640;
 
 type SharedStatus = Arc<RwLock<CameraStatus>>;
 type CommandResponse = Sender<Result<RecordingResult, String>>;
 
 enum ControlCommand {
-    StartRecording {
-        config: EncoderConfig,
-        response: CommandResponse,
-    },
-    StopRecording {
-        response: CommandResponse,
-    },
     StartMonitoring {
         request: MonitorRequest,
         response: Sender<Result<MonitorStatus, String>>,
@@ -46,8 +46,27 @@ enum ControlCommand {
     Shutdown,
 }
 
-struct ActiveRecording {
-    encoder: Option<Box<dyn VideoEncoder>>,
+/// 发往常驻编码线程的命令。
+enum EncoderCommand {
+    Start {
+        config: EncoderConfig,
+        response: CommandResponse,
+    },
+    Stop {
+        response: CommandResponse,
+    },
+}
+
+/// worker 与常驻编码线程的共享状态：已编码帧数（供 HUD）与是否录制中。
+#[derive(Default)]
+struct RecordingShared {
+    encoded_frames: AtomicU64,
+    recording: AtomicBool,
+}
+
+/// 编码线程内的活动录制。
+struct ActiveEncoder {
+    encoder: FfmpegEncoder,
     path: PathBuf,
     started_at: Instant,
     encoded_frames: u64,
@@ -58,6 +77,8 @@ pub struct CameraSession {
     camera: CallbackCamera,
     control_tx: Sender<ControlCommand>,
     worker: Option<JoinHandle<()>>,
+    encoder_command_tx: Sender<EncoderCommand>,
+    encoder_thread: Option<JoinHandle<()>>,
     status: SharedStatus,
     monitor_status: SharedMonitorStatus,
     dropped_frames: Arc<AtomicU64>,
@@ -105,6 +126,14 @@ impl CameraSession {
             request.fps,
         );
         let device_name = camera.info().human_name();
+        eprintln!(
+            "摄像头 {} 打开：{}x{} @ {}fps，像素格式 {:?}",
+            request.index,
+            width,
+            height,
+            fps,
+            format.format()
+        );
 
         {
             let mut current = status.write().map_err(|_| "状态锁已损坏")?;
@@ -117,9 +146,32 @@ impl CameraSession {
         }
 
         let monitor_status = Arc::new(RwLock::new(MonitorStatus::default()));
+
+        // 常驻编码线程随会话启动待命：开始/停止录制只是线程内开关 muxer，
+        // 初始化开销（含无 GPU 时的 nvenc/qsv 探测）不会阻塞 worker。
+        let (encoder_frame_tx, encoder_frame_rx) = bounded::<Arc<[u8]>>(ENCODER_QUEUE_SIZE);
+        let (encoder_command_tx, encoder_command_rx) = bounded::<EncoderCommand>(4);
+        let recording_shared = Arc::new(RecordingShared::default());
+        let encoder_shared = Arc::clone(&recording_shared);
+        let encoder_status = Arc::clone(&status);
+        let encoder_dropped = Arc::clone(&dropped_frames);
+        let encoder_thread = thread::Builder::new()
+            .name("video-encoder".into())
+            .spawn(move || {
+                run_resident_encoder(
+                    encoder_frame_rx,
+                    encoder_command_rx,
+                    encoder_shared,
+                    encoder_status,
+                    encoder_dropped,
+                );
+            })
+            .map_err(|error| format!("启动编码线程失败：{error}"))?;
+
         let worker_status = Arc::clone(&status);
         let worker_monitor_status = Arc::clone(&monitor_status);
         let worker_dropped = Arc::clone(&dropped_frames);
+        let worker_shared = Arc::clone(&recording_shared);
         let worker = thread::Builder::new()
             .name("camera-pipeline".into())
             .spawn(move || {
@@ -132,6 +184,8 @@ impl CameraSession {
                     worker_dropped,
                     width,
                     height,
+                    encoder_frame_tx,
+                    worker_shared,
                 );
             })
             .map_err(|error| format!("启动摄像头处理线程失败：{error}"))?;
@@ -146,6 +200,8 @@ impl CameraSession {
             camera,
             control_tx,
             worker: Some(worker),
+            encoder_command_tx,
+            encoder_thread: Some(encoder_thread),
             status,
             monitor_status,
             dropped_frames,
@@ -164,22 +220,22 @@ impl CameraSession {
             output: path,
         };
         let (response, result) = bounded(1);
-        self.control_tx
-            .send(ControlCommand::StartRecording { config, response })
-            .map_err(|_| "摄像头处理线程已停止".to_string())?;
+        self.encoder_command_tx
+            .send(EncoderCommand::Start { config, response })
+            .map_err(|_| "编码线程已停止".to_string())?;
         result
             .recv()
-            .map_err(|_| "启动录制时处理线程异常退出".to_string())?
+            .map_err(|_| "启动录制时编码线程异常退出".to_string())?
     }
 
     pub fn stop_recording(&self) -> Result<RecordingResult, String> {
         let (response, result) = bounded(1);
-        self.control_tx
-            .send(ControlCommand::StopRecording { response })
-            .map_err(|_| "摄像头处理线程已停止".to_string())?;
+        self.encoder_command_tx
+            .send(EncoderCommand::Stop { response })
+            .map_err(|_| "编码线程已停止".to_string())?;
         result
             .recv()
-            .map_err(|_| "停止录制时处理线程异常退出".to_string())?
+            .map_err(|_| "停止录制时编码线程异常退出".to_string())?
     }
 
     pub fn start_monitoring(&self, request: MonitorRequest) -> Result<MonitorStatus, String> {
@@ -224,10 +280,16 @@ impl Drop for CameraSession {
             eprintln!("停止摄像头采集失败：{error}");
         }
         let _ = self.control_tx.send(ControlCommand::Shutdown);
-        if let Some(worker) = self.worker.take() {
-            if worker.join().is_err() {
-                eprintln!("摄像头处理线程异常退出");
-            }
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
+        {
+            eprintln!("摄像头处理线程异常退出");
+        }
+        // worker 退出后帧通道断开，编码线程收尾未完成录制后自行退出。
+        if let Some(encoder) = self.encoder_thread.take()
+            && encoder.join().is_err()
+        {
+            eprintln!("编码线程异常退出");
         }
     }
 }
@@ -340,42 +402,46 @@ fn run_worker(
     dropped_frames: Arc<AtomicU64>,
     width: u32,
     height: u32,
+    encoder_frame_tx: Sender<Arc<[u8]>>,
+    recording_shared: Arc<RecordingShared>,
 ) {
-    let mut active: Option<ActiveRecording> = None;
     let mut monitor: Option<MonitorWorker> = None;
     // nokhwa 的 NV12/YUYV 解码器检查 slice 长度，而不是 Vec 容量。
     let mut rgb = vec![0; width as usize * height as usize * 3];
     let mut last_preview = Instant::now() - PREVIEW_INTERVAL;
+    // 临时诊断：统计各阶段耗时定位丢帧瓶颈，确认后移除。
+    let mut diag_frames = 0u32;
+    let mut diag_decode = Duration::ZERO;
+    let mut diag_preview = Duration::ZERO;
+    let mut diag_encode = Duration::ZERO;
+    let mut diag_since = Instant::now();
 
     'worker: loop {
         while let Ok(command) = control_rx.try_recv() {
-            if handle_control(
-                command,
-                &mut active,
-                &mut monitor,
-                &status,
-                &monitor_status,
-                &dropped_frames,
-            ) {
+            if handle_control(command, &mut monitor, &monitor_status) {
                 break 'worker;
             }
         }
 
         match frame_rx.recv_timeout(Duration::from_millis(50)) {
             Ok(buffer) => {
+                let decode_started = Instant::now();
                 if let Err(error) = buffer.decode_image_to_buffer::<RgbFormat>(&mut rgb) {
                     set_frame_error(
                         &status,
-                        active.is_some(),
+                        recording_shared.recording.load(Ordering::Relaxed),
                         format!("解码摄像头帧失败：{error}"),
                     );
                     continue;
                 }
+                diag_decode += decode_started.elapsed();
 
                 let dropped = dropped_frames.load(Ordering::Relaxed);
                 if let Ok(mut current) = status.write() {
                     current.captured_frames += 1;
                     current.dropped_frames = dropped;
+                    current.encoded_frames =
+                        recording_shared.encoded_frames.load(Ordering::Relaxed);
                 }
 
                 if let Some(worker) = monitor.as_ref() {
@@ -383,103 +449,55 @@ fn run_worker(
                 }
 
                 if last_preview.elapsed() >= PREVIEW_INTERVAL {
+                    let preview_started = Instant::now();
                     let detections = monitor_status
                         .read()
                         .map(|current| current.detections.clone())
                         .unwrap_or_default();
                     emit_preview(&app, &rgb, width, height, &detections);
+                    diag_preview += preview_started.elapsed();
                     last_preview = Instant::now();
                 }
 
-                let mut encoding_error = None;
-                if let Some(recording) = active.as_mut() {
-                    let result = recording
-                        .encoder
-                        .as_mut()
-                        .expect("活动录制必须有编码器")
-                        .write_rgb24(&rgb);
-                    match result {
-                        Ok(()) => {
-                            recording.encoded_frames += 1;
-                            if let Ok(mut current) = status.write() {
-                                current.encoded_frames = recording.encoded_frames;
-                            }
-                        }
-                        Err(error) => encoding_error = Some(error.to_string()),
-                    }
+                // 录制中才把帧交给常驻编码线程：一份 6MB 拷贝 + try_send。
+                // 队列满说明编码持续跟不上，计为丢弃；编码线程内的错误由它自行收尾上报。
+                let encode_started = Instant::now();
+                if recording_shared.recording.load(Ordering::Relaxed)
+                    && encoder_frame_tx.try_send(Arc::from(rgb.as_slice())).is_err()
+                {
+                    dropped_frames.fetch_add(1, Ordering::Relaxed);
                 }
+                diag_encode += encode_started.elapsed();
 
-                if let Some(error) = encoding_error {
-                    if let Some(recording) = active.take() {
-                        let _ = finish_recording(recording, &status, dropped);
-                    }
-                    set_frame_error(&status, false, format!("写入 FFmpeg 失败：{error}"));
+                diag_frames += 1;
+                if diag_since.elapsed() >= Duration::from_secs(2) {
+                    eprintln!(
+                        "pipeline 诊断：{} 帧，平均每帧 decode {:?}，窗口内 preview 共 {:?} / encode 共 {:?}，累计丢弃 {}",
+                        diag_frames,
+                        diag_decode / diag_frames.max(1),
+                        diag_preview,
+                        diag_encode,
+                        dropped,
+                    );
+                    diag_frames = 0;
+                    diag_decode = Duration::ZERO;
+                    diag_preview = Duration::ZERO;
+                    diag_encode = Duration::ZERO;
+                    diag_since = Instant::now();
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
-
-    if let Some(recording) = active.take() {
-        let dropped = dropped_frames.load(Ordering::Relaxed);
-        let _ = finish_recording(recording, &status, dropped);
-    }
 }
 
 fn handle_control(
     command: ControlCommand,
-    active: &mut Option<ActiveRecording>,
     monitor: &mut Option<MonitorWorker>,
-    status: &SharedStatus,
     monitor_status: &SharedMonitorStatus,
-    dropped_frames: &AtomicU64,
 ) -> bool {
     match command {
-        ControlCommand::StartRecording { config, response } => {
-            if active.is_some() {
-                let _ = response.send(Err("已经在录制中".into()));
-                return false;
-            }
-            let path = config.output.clone();
-            match FfmpegEncoder::new(config) {
-                Ok(encoder) => {
-                    let dropped = dropped_frames.load(Ordering::Relaxed);
-                    *active = Some(ActiveRecording {
-                        encoder: Some(Box::new(encoder)),
-                        path: path.clone(),
-                        started_at: Instant::now(),
-                        encoded_frames: 0,
-                        dropped_at_start: dropped,
-                    });
-                    if let Ok(mut current) = status.write() {
-                        current.state = CameraState::Recording;
-                        current.encoded_frames = 0;
-                        current.output_path = Some(path.clone());
-                        current.last_error = None;
-                    }
-                    let _ = response.send(Ok(RecordingResult::started(path)));
-                }
-                Err(error) => {
-                    let message = format!("启动 FFmpeg 失败：{error}");
-                    set_frame_error(status, false, message.clone());
-                    let _ = response.send(Err(message));
-                }
-            }
-            false
-        }
-        ControlCommand::StopRecording { response } => {
-            let Some(recording) = active.take() else {
-                let _ = response.send(Err("当前没有正在进行的录制".into()));
-                return false;
-            };
-            if let Ok(mut current) = status.write() {
-                current.state = CameraState::Stopping;
-            }
-            let dropped = dropped_frames.load(Ordering::Relaxed);
-            let _ = response.send(finish_recording(recording, status, dropped));
-            false
-        }
         ControlCommand::StartMonitoring { request, response } => {
             if monitor.is_some() {
                 let _ = response.send(Err("条码监听已经在运行".into()));
@@ -515,29 +533,144 @@ fn handle_control(
     }
 }
 
-fn finish_recording(
-    mut recording: ActiveRecording,
+/// 常驻编码线程：随摄像头会话启动待命。录制只是线程内开关 muxer，
+/// worker 全程不参与开始/停止，因此初始化与收尾都不会阻塞采集造成丢帧。
+fn run_resident_encoder(
+    frame_rx: Receiver<Arc<[u8]>>,
+    command_rx: Receiver<EncoderCommand>,
+    shared: Arc<RecordingShared>,
+    status: SharedStatus,
+    dropped_frames: Arc<AtomicU64>,
+) {
+    warm_encoder_cache();
+    let mut active: Option<ActiveEncoder> = None;
+    loop {
+        select! {
+            recv(frame_rx) -> message => {
+                let Ok(frame) = message else { break };
+                let Some(recording) = active.as_mut() else { continue };
+                match recording.encoder.write_rgb24(&frame) {
+                    Ok(()) => {
+                        recording.encoded_frames += 1;
+                        shared
+                            .encoded_frames
+                            .store(recording.encoded_frames, Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        // 写帧出错：尽力收尾保留已编码内容，状态置为错误。
+                        shared.recording.store(false, Ordering::Relaxed);
+                        let recording = active.take().expect("活动录制必须存在");
+                        let _ = finish_active(
+                            recording,
+                            &status,
+                            &dropped_frames,
+                            Some(error.to_string()),
+                        );
+                    }
+                }
+            }
+            recv(command_rx) -> message => {
+                let Ok(command) = message else { break };
+                match command {
+                    EncoderCommand::Start { config, response } => {
+                        if active.is_some() {
+                            let _ = response.send(Err("已经在录制中".into()));
+                            continue;
+                        }
+                        let path = config.output.clone();
+                        match FfmpegEncoder::new(config) {
+                            Ok(encoder) => {
+                                shared.encoded_frames.store(0, Ordering::Relaxed);
+                                active = Some(ActiveEncoder {
+                                    encoder,
+                                    path: path.clone(),
+                                    started_at: Instant::now(),
+                                    encoded_frames: 0,
+                                    dropped_at_start: dropped_frames.load(Ordering::Relaxed),
+                                });
+                                // 置标志后 worker 才开始送帧，此前的帧不属于本次录制。
+                                shared.recording.store(true, Ordering::Relaxed);
+                                if let Ok(mut current) = status.write() {
+                                    current.state = CameraState::Recording;
+                                    current.encoded_frames = 0;
+                                    current.output_path = Some(path.clone());
+                                    current.last_error = None;
+                                }
+                                let _ = response.send(Ok(RecordingResult::started(path)));
+                            }
+                            Err(error) => {
+                                let message = format!("启动 FFmpeg 失败：{error}");
+                                if let Ok(mut current) = status.write() {
+                                    current.set_error(message.clone());
+                                }
+                                let _ = response.send(Err(message));
+                            }
+                        }
+                    }
+                    EncoderCommand::Stop { response } => {
+                        let Some(mut recording) = active.take() else {
+                            let _ = response.send(Err("当前没有正在进行的录制".into()));
+                            continue;
+                        };
+                        // 先清标志让 worker 停止送帧，再把已入队的帧写完收尾。
+                        shared.recording.store(false, Ordering::Relaxed);
+                        if let Ok(mut current) = status.write() {
+                            current.state = CameraState::Stopping;
+                        }
+                        let mut drain_error = None;
+                        while let Ok(frame) = frame_rx.try_recv() {
+                            if drain_error.is_some() {
+                                continue;
+                            }
+                            match recording.encoder.write_rgb24(&frame) {
+                                Ok(()) => recording.encoded_frames += 1,
+                                Err(error) => drain_error = Some(error.to_string()),
+                            }
+                        }
+                        let _ = response.send(finish_active(
+                            recording,
+                            &status,
+                            &dropped_frames,
+                            drain_error,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    // worker 或会话退出：尽力收尾未完成的录制。
+    if let Some(recording) = active.take() {
+        shared.recording.store(false, Ordering::Relaxed);
+        let _ = finish_active(recording, &status, &dropped_frames, None);
+    }
+}
+
+fn finish_active(
+    recording: ActiveEncoder,
     status: &SharedStatus,
-    dropped_frames: u64,
+    dropped_frames: &AtomicU64,
+    write_error: Option<String>,
 ) -> Result<RecordingResult, String> {
-    let finish_result = recording
-        .encoder
-        .take()
-        .expect("活动录制必须有编码器")
+    let dropped = dropped_frames.load(Ordering::Relaxed);
+    let finish_result = Box::new(recording.encoder)
         .finish()
         .map_err(|error| format!("完成 MP4 封装失败：{error}"));
+    let outcome = match (write_error, finish_result) {
+        (Some(error), _) => Err(error),
+        (None, Err(error)) => Err(error),
+        (None, Ok(())) => Ok(()),
+    };
     let result = RecordingResult {
         path: recording.path,
         encoded_frames: recording.encoded_frames,
-        dropped_frames: dropped_frames.saturating_sub(recording.dropped_at_start),
+        dropped_frames: dropped.saturating_sub(recording.dropped_at_start),
         duration_ms: recording.started_at.elapsed().as_millis() as u64,
     };
-
     if let Ok(mut current) = status.write() {
         current.encoded_frames = result.encoded_frames;
-        current.dropped_frames = dropped_frames;
+        current.dropped_frames = dropped;
         current.output_path = Some(result.path.clone());
-        match &finish_result {
+        match &outcome {
             Ok(()) => {
                 current.state = CameraState::Capturing;
                 current.last_error = None;
@@ -545,7 +678,7 @@ fn finish_recording(
             Err(error) => current.set_error(error.clone()),
         }
     }
-    finish_result.map(|()| result)
+    outcome.map(|()| result)
 }
 
 fn set_frame_error(status: &SharedStatus, recording: bool, error: String) {
@@ -565,27 +698,50 @@ fn emit_preview(
     height: u32,
     detections: &[BarcodeDetection],
 ) {
-    let mut jpeg = Vec::with_capacity(rgb.len() / 4);
-    let mut encoder = JpegEncoder::new_with_quality(&mut jpeg, 72);
-    let mut preview =
-        RgbImage::from_raw(width, height, rgb.to_vec()).expect("RGB 预览缓冲区大小必须匹配分辨率");
+    let scale = if width > PREVIEW_MAX_WIDTH {
+        PREVIEW_MAX_WIDTH as f32 / width as f32
+    } else {
+        1.0
+    };
+    let preview_width = ((width as f32 * scale).round() as u32).max(1);
+    let preview_height = ((height as f32 * scale).round() as u32).max(1);
+    // image::imageops::resize 的 Triangle 采样在 1080p→640x360 下约 78ms，
+    // swscale 的 SIMD 路径约 1-2ms，周期性预览不应占满帧预算。
+    let mut preview = if scale < 1.0 {
+        match downscale_rgb24(rgb, width, height, preview_width, preview_height) {
+            Ok(image) => image,
+            Err(error) => {
+                eprintln!("缩放摄像头预览失败：{error}");
+                return;
+            }
+        }
+    } else {
+        RgbImage::from_raw(width, height, rgb.to_vec())
+            .expect("RGB 预览缓冲区大小必须匹配分辨率")
+    };
     for detection in detections {
         if detection.width < 1.0 || detection.height < 1.0 {
             continue;
         }
         draw_hollow_rect_mut(
             &mut preview,
-            Rect::at(detection.x.round() as i32, detection.y.round() as i32).of_size(
-                detection.width.round() as u32,
-                detection.height.round() as u32,
+            Rect::at(
+                (detection.x * scale).round() as i32,
+                (detection.y * scale).round() as i32,
+            )
+            .of_size(
+                ((detection.width * scale).round() as u32).max(1),
+                ((detection.height * scale).round() as u32).max(1),
             ),
             Rgb([255, 59, 48]),
         );
     }
+    let mut jpeg = Vec::with_capacity(preview_width as usize * preview_height as usize / 2);
+    let mut encoder = JpegEncoder::new_with_quality(&mut jpeg, 72);
     if let Err(error) = encoder.encode(
-        preview.into_raw().as_slice(),
-        width,
-        height,
+        preview.as_raw(),
+        preview_width,
+        preview_height,
         image::ExtendedColorType::Rgb8,
     ) {
         eprintln!("生成摄像头预览失败：{error}");
@@ -593,12 +749,74 @@ fn emit_preview(
     }
     let event = PreviewEvent {
         jpeg_base64: BASE64.encode(jpeg),
-        width,
-        height,
+        width: preview_width,
+        height: preview_height,
         captured_at_ms: now_millis().unwrap_or_default(),
     };
     if let Err(error) = app.emit("camera-preview", event) {
         eprintln!("发送摄像头预览失败：{error}");
+    }
+}
+
+/// swscale 的 SIMD 缩放：1080p→640x360 约 1-2ms，替代 image::imageops::resize（约 78ms）。
+fn downscale_rgb24(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    preview_width: u32,
+    preview_height: u32,
+) -> Result<RgbImage, ffmpeg_next::Error> {
+    let mut scaler = ScalingContext::get(
+        Pixel::RGB24,
+        width,
+        height,
+        Pixel::RGB24,
+        preview_width,
+        preview_height,
+        ScalingFlags::BILINEAR,
+    )?;
+
+    let mut input = frame::Video::new(Pixel::RGB24, width, height);
+    let row_len = width as usize * 3;
+    let input_stride = input.stride(0);
+    copy_rows(
+        rgb,
+        row_len,
+        input.data_mut(0),
+        input_stride,
+        row_len,
+        height as usize,
+    );
+
+    let mut output = frame::Video::new(Pixel::RGB24, preview_width, preview_height);
+    scaler.run(&input, &mut output)?;
+
+    let preview_row_len = preview_width as usize * 3;
+    let mut scaled = vec![0; preview_row_len * preview_height as usize];
+    copy_rows(
+        output.data(0),
+        output.stride(0),
+        &mut scaled,
+        preview_row_len,
+        preview_row_len,
+        preview_height as usize,
+    );
+    Ok(RgbImage::from_raw(preview_width, preview_height, scaled)
+        .expect("缩放后的 RGB 缓冲区大小必须匹配预览分辨率"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_rows(
+    source: &[u8],
+    source_stride: usize,
+    dest: &mut [u8],
+    dest_stride: usize,
+    row_len: usize,
+    rows: usize,
+) {
+    for y in 0..rows {
+        dest[y * dest_stride..y * dest_stride + row_len]
+            .copy_from_slice(&source[y * source_stride..y * source_stride + row_len]);
     }
 }
 
@@ -626,6 +844,43 @@ fn now_millis() -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bench_nv12_decode_and_preview_cost() {
+        use nokhwa::utils::{FrameFormat, Resolution};
+
+        let (width, height) = (1920u32, 1080u32);
+        let mut nv12 = vec![0u8; (width * height * 3 / 2) as usize];
+        for (index, byte) in nv12[..(width * height) as usize].iter_mut().enumerate() {
+            *byte = (index % 251) as u8;
+        }
+        nv12[(width * height) as usize..].fill(128);
+
+        let buffer = Buffer::new(Resolution::new(width, height), &nv12, FrameFormat::NV12);
+        let mut rgb = vec![0u8; (width * height * 3) as usize];
+        let rounds = 5u32;
+        let mut decode_total = Duration::ZERO;
+        for _ in 0..rounds {
+            let started = Instant::now();
+            buffer
+                .decode_image_to_buffer::<RgbFormat>(&mut rgb)
+                .unwrap();
+            decode_total += started.elapsed();
+        }
+        eprintln!("nv12->rgb 1080p 平均: {:?}", decode_total / rounds);
+
+        let started = Instant::now();
+        let preview = downscale_rgb24(&rgb, width, height, 640, 360).unwrap();
+        eprintln!("swscale 1080p->640x360: {:?}", started.elapsed());
+
+        let started = Instant::now();
+        let mut jpeg = Vec::new();
+        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg, 72);
+        encoder
+            .encode(preview.as_raw(), 640, 360, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        eprintln!("jpeg 640x360: {:?}", started.elapsed());
+    }
 
     #[test]
     fn recording_name_is_mp4_and_contains_timestamp() {

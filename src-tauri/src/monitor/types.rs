@@ -11,37 +11,26 @@ pub struct MonitorRequest {
     pub confidence: f32,
     #[serde(default = "default_iou")]
     pub iou: f32,
-    /// 预先配置的固定扫码子窗口（相对比例），None 表示整幅画面送入 YOLO。
-    #[serde(default)]
-    pub scan_window: Option<ScanWindow>,
 }
 
-/// 固定扫码子窗口，坐标基于原图相对比例（0.0 ~ 1.0）定义，适配任意分辨率。
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ScanWindow {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-}
+/// YOLO 识别区上限：子窗口每维最大 640 像素。
+pub const MAX_SCAN_WINDOW: u32 = 640;
 
-impl ScanWindow {
-    /// 按当前帧真实分辨率换算为像素窗口 (x, y, width, height)，并夹取到帧范围内。
-    pub fn resolve(&self, frame_width: u32, frame_height: u32) -> (u32, u32, u32, u32) {
-        let max_x = frame_width as f32;
-        let max_y = frame_height as f32;
-        let x1 = (self.x * max_x).floor().clamp(0.0, max_x);
-        let y1 = (self.y * max_y).floor().clamp(0.0, max_y);
-        let x2 = ((self.x + self.width) * max_x).ceil().clamp(x1, max_x);
-        let y2 = ((self.y + self.height) * max_y).ceil().clamp(y1, max_y);
-        (
-            x1 as u32,
-            y1 as u32,
-            (x2 - x1).max(1.0) as u32,
-            (y2 - y1).max(1.0) as u32,
-        )
+/// 固定居中的 YOLO 识别区：任一维超过 640 才裁剪，窗口逐维取 min(640, 帧尺寸)，
+/// 如 1920×1080 → 居中 640×640，1920×360 → 居中 640×360；
+/// 整幅落在 640×640 内（如 640×360）则返回 None，整帧送检。
+pub fn centered_scan_window(frame_width: u32, frame_height: u32) -> Option<(u32, u32, u32, u32)> {
+    if frame_width <= MAX_SCAN_WINDOW && frame_height <= MAX_SCAN_WINDOW {
+        return None;
     }
+    let width = frame_width.min(MAX_SCAN_WINDOW);
+    let height = frame_height.min(MAX_SCAN_WINDOW);
+    Some((
+        (frame_width - width) / 2,
+        (frame_height - height) / 2,
+        width,
+        height,
+    ))
 }
 
 fn default_model_path() -> String {
@@ -66,19 +55,6 @@ impl MonitorRequest {
         }
         if !(0.0..=1.0).contains(&self.iou) || !self.iou.is_finite() {
             return Err("IoU 必须在 0 到 1 之间".into());
-        }
-        if let Some(window) = &self.scan_window {
-            let ratios_valid = [window.x, window.y, window.width, window.height]
-                .iter()
-                .all(|value| value.is_finite() && (0.0..=1.0).contains(value));
-            if !ratios_valid
-                || window.width <= 0.0
-                || window.height <= 0.0
-                || window.x + window.width > 1.0
-                || window.y + window.height > 1.0
-            {
-                return Err("扫码子窗口必须为 0 到 1 的相对比例，且完整落在画面内".into());
-            }
         }
         Ok(())
     }
@@ -170,6 +146,18 @@ pub struct MonitorStatus {
     pub yolo_skipped: u64,
 }
 
+/// 静态图片一次性扫描结果：整图 YOLO 检出 + 逐 ROI 解码的完整汇总。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageScanResult {
+    /// 解码后的图片真实宽高，前端据此定位检测框叠加层。
+    pub width: u32,
+    pub height: u32,
+    /// 单次 YOLO 全图推理耗时。
+    pub inference_ms: u64,
+    pub detections: Vec<BarcodeDetection>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RgbFrame {
     pub width: u32,
@@ -227,7 +215,6 @@ mod tests {
             model_path: default_model_path(),
             confidence: 0.6,
             iou: 0.45,
-            scan_window: None,
         };
         assert!(valid.validate().is_ok());
         assert!(
@@ -249,55 +236,20 @@ mod tests {
     }
 
     #[test]
-    fn scan_window_resolves_against_actual_frame_size() {
-        let window = ScanWindow {
-            x: 0.25,
-            y: 0.5,
-            width: 0.5,
-            height: 0.5,
-        };
-        // 高分辨率
-        assert_eq!(window.resolve(3840, 2160), (960, 1080, 1920, 1080));
-        // 低分辨率
-        assert_eq!(window.resolve(640, 480), (160, 240, 320, 240));
+    fn centered_scan_window_caps_each_dimension_at_640() {
+        // 1920×1080 → 居中固定 640×640。
+        assert_eq!(centered_scan_window(1920, 1080), Some((640, 220, 640, 640)));
+        // 只有一维超限：另一维取整帧，如 1920×360 → 居中 640×360。
+        assert_eq!(centered_scan_window(1920, 360), Some((640, 0, 640, 360)));
+        // 奇数宽度居中向左取整。
+        assert_eq!(centered_scan_window(641, 640), Some((0, 0, 640, 640)));
     }
 
     #[test]
-    fn scan_window_must_stay_inside_frame() {
-        let valid = MonitorRequest {
-            model_path: default_model_path(),
-            confidence: 0.6,
-            iou: 0.45,
-            scan_window: Some(ScanWindow {
-                x: 0.5,
-                y: 0.0,
-                width: 0.5,
-                height: 1.0,
-            }),
-        };
-        assert!(valid.validate().is_ok());
-        assert!(
-            MonitorRequest {
-                scan_window: Some(ScanWindow {
-                    x: 0.6,
-                    width: 0.5,
-                    ..valid.scan_window.unwrap()
-                }),
-                ..valid.clone()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            MonitorRequest {
-                scan_window: Some(ScanWindow {
-                    width: 0.0,
-                    ..valid.scan_window.unwrap()
-                }),
-                ..valid
-            }
-            .validate()
-            .is_err()
-        );
+    fn small_frame_uses_whole_image() {
+        // 整幅落在 640×640 内（如 640×360）直接整帧送 YOLO。
+        assert_eq!(centered_scan_window(640, 360), None);
+        assert_eq!(centered_scan_window(640, 640), None);
+        assert_eq!(centered_scan_window(320, 240), None);
     }
 }

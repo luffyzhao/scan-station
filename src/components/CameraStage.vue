@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from "vue";
-import type { Operation, ScanWindow } from "../types";
+import { computed } from "vue";
+import type { Operation } from "../types";
 
-// 实时预览面板：预览图、HUD、CAM/REC 标签、空状态与高分辨率识别区 SVG 叠加。
+// 实时预览面板：预览图、HUD、CAM/REC/采集指标标签、空状态与高分辨率识别区 SVG 叠加。
 const props = defineProps<{
   previewUrl: string;
   /** 帧真实宽高，作为识别区 SVG 的 viewBox，保证与 object-fit: contain 的图像严格对齐。 */
@@ -19,148 +19,34 @@ const props = defineProps<{
   formatLabel: string;
   frameText: string;
   lastInferenceText: string;
-  scanWindow: ScanWindow;
+  capturedFrames: number;
+  encodedFrames: number;
+  droppedFrames: number;
   showScanWindow: boolean;
-  /** 监听运行中锁定识别区，禁止拖动/缩放。 */
-  scanWindowLocked: boolean;
 }>();
 const emit = defineEmits<{
   open: [];
-  "update:scanWindow": [value: ScanWindow];
 }>();
 
-// ---- 识别区拖动/缩放 ----
+/** YOLO 识别区每维上限（与后端 MAX_SCAN_WINDOW 一致）。 */
+const MAX_SCAN_WINDOW = 640;
 
-type DragMode = "move" | "n" | "s" | "e" | "w" | "nw" | "ne" | "sw" | "se";
-
-interface DragState {
-  mode: DragMode;
-  startX: number;
-  startY: number;
-  /** 拖动起始时的识别区（帧像素坐标）。 */
-  origin: { x: number; y: number; width: number; height: number };
-}
-
-const svgRef = ref<SVGSVGElement | null>(null);
-const drag = ref<DragState | null>(null);
-
-/** 识别区的帧像素坐标（viewBox 坐标系）。 */
-const windowPx = computed(() => ({
-  x: props.scanWindow.x * props.frameWidth,
-  y: props.scanWindow.y * props.frameHeight,
-  width: props.scanWindow.width * props.frameWidth,
-  height: props.scanWindow.height * props.frameHeight,
-}));
-
-const handleSize = computed(
-  () => Math.max(props.frameWidth, props.frameHeight) * 0.018,
-);
-
-const HANDLE_CURSORS: Record<DragMode, string> = {
-  move: "move",
-  n: "ns-resize",
-  s: "ns-resize",
-  e: "ew-resize",
-  w: "ew-resize",
-  nw: "nwse-resize",
-  se: "nwse-resize",
-  ne: "nesw-resize",
-  sw: "nesw-resize",
-};
-
-/** 四角 + 四边中点控制点。 */
-const handles = computed(() => {
-  const { x, y, width, height } = windowPx.value;
-  const positions: Array<[DragMode, number, number]> = [
-    ["nw", x, y],
-    ["n", x + width / 2, y],
-    ["ne", x + width, y],
-    ["e", x + width, y + height / 2],
-    ["se", x + width, y + height],
-    ["s", x + width / 2, y + height],
-    ["sw", x, y + height],
-    ["w", x, y + height / 2],
-  ];
-  return positions.map(([mode, cx, cy]) => ({
-    mode,
-    x: cx - handleSize.value / 2,
-    y: cy - handleSize.value / 2,
-    cursor: HANDLE_CURSORS[mode],
-  }));
+/** 固定居中的识别区（帧像素坐标，viewBox 坐标系）：逐维取 min(640, 帧尺寸)。 */
+const windowPx = computed(() => {
+  const width = Math.min(MAX_SCAN_WINDOW, props.frameWidth);
+  const height = Math.min(MAX_SCAN_WINDOW, props.frameHeight);
+  return {
+    x: (props.frameWidth - width) / 2,
+    y: (props.frameHeight - height) / 2,
+    width,
+    height,
+  };
 });
 
-const clamp = (value: number, min: number, max: number) =>
-  Math.min(max, Math.max(min, value));
-
-/** 指针坐标 → SVG viewBox（帧像素）坐标，自动处理 contain 留白。 */
-function toFramePoint(event: PointerEvent) {
-  const svg = svgRef.value;
-  const matrix = svg?.getScreenCTM();
-  if (!svg || !matrix) return null;
-  const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(
-    matrix.inverse(),
-  );
-  return { x: point.x, y: point.y };
-}
-
-function startDrag(mode: DragMode, event: PointerEvent) {
-  if (props.scanWindowLocked) return;
-  const point = toFramePoint(event);
-  if (!point) return;
-  drag.value = { mode, startX: point.x, startY: point.y, origin: { ...windowPx.value } };
-  window.addEventListener("pointermove", onDrag);
-  window.addEventListener("pointerup", endDrag);
-  event.preventDefault();
-  event.stopPropagation();
-}
-
-function onDrag(event: PointerEvent) {
-  const current = drag.value;
-  if (!current) return;
-  const point = toFramePoint(event);
-  if (!point) return;
-  const dx = point.x - current.startX;
-  const dy = point.y - current.startY;
-  const frameW = props.frameWidth;
-  const frameH = props.frameHeight;
-  // 最小尺寸：帧宽高的 5%，避免缩成不可见的点。
-  const minW = frameW * 0.05;
-  const minH = frameH * 0.05;
-  let { x, y, width, height } = current.origin;
-  const mode = current.mode;
-  if (mode === "move") {
-    x = clamp(x + dx, 0, frameW - width);
-    y = clamp(y + dy, 0, frameH - height);
-  } else {
-    if (mode.includes("w")) {
-      const nextX = clamp(x + dx, 0, x + width - minW);
-      width += x - nextX;
-      x = nextX;
-    }
-    if (mode.includes("e")) width = clamp(width + dx, minW, frameW - x);
-    if (mode.includes("n")) {
-      const nextY = clamp(y + dy, 0, y + height - minH);
-      height += y - nextY;
-      y = nextY;
-    }
-    if (mode.includes("s")) height = clamp(height + dy, minH, frameH - y);
-  }
-  emit("update:scanWindow", {
-    x: x / frameW,
-    y: y / frameH,
-    width: width / frameW,
-    height: height / frameH,
-  });
-}
-
-function endDrag() {
-  drag.value = null;
-  window.removeEventListener("pointermove", onDrag);
-  window.removeEventListener("pointerup", endDrag);
-}
-
-// 拖拽中途组件卸载时移除全局监听，避免泄漏。
-onBeforeUnmount(endDrag);
+/** 识别区标签字号：viewBox 随帧分辨率缩放，字号按帧尺寸等比取值。 */
+const labelSize = computed(
+  () => Math.max(props.frameWidth, props.frameHeight) * 0.024,
+);
 </script>
 
 <template>
@@ -180,12 +66,15 @@ onBeforeUnmount(endDrag);
         <div class="app-stage-hud" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
         <div class="app-camera-tag"><span>CAM 01</span><strong>{{ deviceName }}</strong></div>
         <div v-if="isRecording" class="app-recording-tag"><span aria-hidden="true"></span>REC <b>{{ recordingClockText }}</b></div>
+        <div class="app-metrics-tag" aria-label="采集管道指标">
+          <span>已捕获<b>{{ capturedFrames.toLocaleString("zh-CN") }}</b></span>
+          <span>已编码<b>{{ encodedFrames.toLocaleString("zh-CN") }}</b></span>
+          <span>已丢弃<b>{{ droppedFrames }}</b></span>
+        </div>
         <div class="app-stage-meta"><span>RGB24 → H.264</span><span>{{ previewTimestamp }}</span></div>
         <svg
           v-if="showScanWindow && frameWidth > 0 && frameHeight > 0"
-          ref="svgRef"
           class="app-scan-window"
-          :class="{ 'is-locked': scanWindowLocked }"
           :viewBox="`0 0 ${frameWidth} ${frameHeight}`"
           preserveAspectRatio="xMidYMid meet"
           aria-label="识别区"
@@ -196,21 +85,13 @@ onBeforeUnmount(endDrag);
             :y="windowPx.y"
             :width="windowPx.width"
             :height="windowPx.height"
-            @pointerdown="startDrag('move', $event)"
           />
-          <template v-if="!scanWindowLocked">
-            <rect
-              v-for="handle in handles"
-              :key="handle.mode"
-              class="app-scan-handle"
-              :x="handle.x"
-              :y="handle.y"
-              :width="handleSize"
-              :height="handleSize"
-              :style="{ cursor: handle.cursor }"
-              @pointerdown="startDrag(handle.mode, $event)"
-            />
-          </template>
+          <text
+            class="app-scan-label"
+            :x="windowPx.x + windowPx.width / 2"
+            :y="windowPx.y + labelSize * 1.4"
+            :font-size="labelSize"
+          >{{ windowPx.width }}×{{ windowPx.height }}</text>
         </svg>
       </template>
       <div v-else class="app-empty">
@@ -259,6 +140,10 @@ onBeforeUnmount(endDrag);
 .app-recording-tag { right: var(--space-4); }
 .app-recording-tag > span { width: 7px; height: 7px; border-radius: 50%; background: var(--color-record); }
 .app-recording-tag b { font-weight: 500; font-variant-numeric: tabular-nums; }
+/* 采集指标 HUD：与 CAM/REC 标签同款遮罩底，顶部居中；不拦截识别区拖拽事件。 */
+.app-metrics-tag { position: absolute; top: var(--space-4); left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: var(--space-2h); padding: var(--space-2) var(--space-2h); background: var(--color-overlay); color: var(--color-video-ink); font: 500 var(--text-xs)/1 var(--font-mono); white-space: nowrap; pointer-events: none; }
+.app-metrics-tag span { display: inline-flex; align-items: baseline; gap: var(--space-1); color: var(--color-video-muted); }
+.app-metrics-tag b { color: var(--color-video-ink); font-weight: 600; font-variant-numeric: tabular-nums; }
 .app-stage-meta { position: absolute; right: var(--space-4); bottom: var(--space-3); left: var(--space-4); display: flex; justify-content: space-between; color: var(--color-video-ink); font: 500 var(--text-xs)/1 var(--font-mono); text-shadow: 0 1px 3px var(--color-preview); }
 .app-preview-foot { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); min-height: 44px; padding-inline: var(--space-3); color: var(--color-ink-2); font-size: var(--text-xs); }
 .app-preview-foot > span { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
@@ -271,9 +156,8 @@ onBeforeUnmount(endDrag);
 .app-empty-icon svg { width: 32px; height: 32px; }
 .app-empty h2 { font: 600 var(--text-lg)/1.4 var(--font-display); }
 .app-empty p { margin: var(--space-2) 0 var(--space-4); color: var(--color-video-muted); font-size: var(--text-sm); }
-/* 识别区叠加层：与预览图同坐标系（viewBox = 帧真实宽高），不干扰后端烧录的检测框。 */
+/* 识别区叠加层：与预览图同坐标系（viewBox = 帧真实宽高），固定居中只读，不拦截指针事件。 */
 .app-scan-window { position: absolute; inset: 0; z-index: 5; width: 100%; height: 100%; pointer-events: none; }
-.app-scan-fill { fill: hsl(2 88% 58% / 8%); stroke: var(--color-primary-bright); stroke-width: 2; stroke-dasharray: 10 6; vector-effect: non-scaling-stroke; pointer-events: all; cursor: move; }
-.app-scan-window.is-locked .app-scan-fill { fill: hsl(2 88% 58% / 5%); stroke-dasharray: 4 6; pointer-events: none; cursor: default; }
-.app-scan-handle { fill: var(--color-primary-bright); stroke: var(--color-video-ink); stroke-width: 1.5; vector-effect: non-scaling-stroke; pointer-events: all; }
+.app-scan-fill { fill: hsl(2 88% 58% / 8%); stroke: var(--color-primary-bright); stroke-width: 2; stroke-dasharray: 10 6; vector-effect: non-scaling-stroke; }
+.app-scan-label { fill: var(--color-primary-bright); font-family: var(--font-mono); font-weight: 600; text-anchor: middle; }
 </style>

@@ -40,6 +40,7 @@ pub fn run() {
             commands::stop_recording,
             commands::start_monitoring,
             commands::stop_monitoring,
+            commands::scan_image,
             commands::get_camera_status,
         ])
         .run(tauri::generate_context!())

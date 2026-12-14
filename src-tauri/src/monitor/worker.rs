@@ -4,8 +4,8 @@ use super::tracker::{
     update_window_streak,
 };
 use super::types::{
-    BarcodeDetection, MonitorMode, MonitorRequest, MonitorStatus, RgbFrame, ScanWindow,
-    resolve_model_path,
+    BarcodeDetection, ImageScanResult, MonitorMode, MonitorRequest, MonitorStatus, RgbFrame,
+    centered_scan_window, resolve_model_path,
 };
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use image::{DynamicImage, ImageBuffer, Rgb, RgbImage};
@@ -94,6 +94,69 @@ impl Drop for MonitorWorker {
     fn drop(&mut self) {
         self.stop_inner();
     }
+}
+
+/// 静态图片一次性扫描：整图 YOLO 检出 → 逐检出建临时 Track → ROI 解码。
+/// 与视频流监听复用同一条检测/解码路径（predict_frame / track_decode），
+/// 但没有调度门控、关联匹配与跨帧状态：
+/// - 上传图片不做识别区裁剪：整幅送入 YOLO，角落的条码也不能漏；
+/// - 静态图没有"下一帧"，解码失败时原地走完 ROI 弹性阶梯
+///   （冷启动 15% → 外扩 30% → 回冷启动），等价于视频里连续失败后的重试；
+/// - 多帧平均降噪不适用：同一帧平均 N 次噪声不变，无收益。
+/// 每次扫描独立加载模型：一次性流程不做常驻缓存，避免与监听线程争抢模型。
+pub fn scan_still_image(
+    request: &MonitorRequest,
+    image_bytes: &[u8],
+) -> Result<ImageScanResult, String> {
+    request.validate()?;
+    let model_path = resolve_model_path(&request.model_path);
+    if !model_path.is_file() {
+        return Err(format!(
+            "模型文件不存在：{}（已检查项目根目录、models 和 src-tauri）",
+            request.model_path
+        ));
+    }
+    let rgb = image::load_from_memory(image_bytes)
+        .map_err(|error| format!("图片解码失败（请上传 JPEG/PNG 图片）：{error}"))?
+        .to_rgb8();
+    let (width, height) = rgb.dimensions();
+    let frame = RgbFrame {
+        width,
+        height,
+        data: rgb.into_raw().into(),
+    };
+
+    let config = InferenceConfig::new()
+        .with_confidence(request.confidence)
+        .with_iou(request.iou);
+    let mut model = YOLOModel::load_with_config(&model_path, config)
+        .map_err(|error| format!("加载条码 ONNX 模型失败：{error}"))?;
+    let mut decoder = RoiDecoder::new(model.names());
+    let mut deduplicator = TextDeduplicator::default();
+
+    let started = Instant::now();
+    let detections = predict_frame(&mut model, &frame, None)?;
+    let inference_ms = started.elapsed().as_millis() as u64;
+
+    let now = Instant::now();
+    let mut results = Vec::with_capacity(detections.len());
+    for (index, detection) in detections.into_iter().enumerate() {
+        let mut track = Track::new(index as u64 + 1, detection);
+        // fail_streak 为 0 即解码成功；否则 track_decode 内部已把 roi_level 推到下一级。
+        for _ in 0..3 {
+            track_decode(&mut decoder, &frame, &mut track, &mut deduplicator, now);
+            if track.fail_streak == 0 {
+                break;
+            }
+        }
+        results.push(track.detection);
+    }
+    Ok(ImageScanResult {
+        width,
+        height,
+        inference_ms,
+        detections: results,
+    })
 }
 
 /// YOLO 触发门控：时间冷却 + 空检测退避 + 场景变化打断 + 预算保护。
@@ -265,16 +328,18 @@ fn run_inference(
             Ok(frame) => {
                 let now = Instant::now();
                 let scene_changed = scene.changed(&frame);
+                // 固定居中的识别区（每维上限 640）：越窗判定与 YOLO 裁剪共用同一窗口。
+                let scan_window = centered_scan_window(frame.width, frame.height);
 
                 // 1) 逐 Track ROI 解码：解码只更新内容字段，失败不删 Track。
-                //    删除只看 YOLO 关联层面的证据：连续 miss / 连续越出 scan_window。
+                //    删除只看 YOLO 关联层面的证据：连续 miss / 连续越出识别区。
                 let mut track_lost = false;
                 let mut tracked_count = 0usize;
                 if !tracks.is_empty() {
                     let mut kept = Vec::with_capacity(tracks.len());
                     for mut track in tracks.drain(..) {
                         track_decode(&mut decoder, &frame, &mut track, &mut deduplicator, now);
-                        update_window_streak(&mut track, request.scan_window, &frame);
+                        update_window_streak(&mut track, scan_window);
                         if lost_reason(&track).is_some() {
                             track_lost = true;
                             continue;
@@ -304,7 +369,7 @@ fn run_inference(
                         Gate::Run(reason) => {
                             trigger_reason = Some(reason);
                             let started = Instant::now();
-                            match predict_frame(&mut model, &frame, request.scan_window) {
+                            match predict_frame(&mut model, &frame, scan_window) {
                                 Ok(detections) => {
                                     let inference = started.elapsed();
                                     inference_ms = Some(inference.as_millis() as u64);
@@ -469,12 +534,15 @@ fn associate_detections(
     associated
 }
 
+/// 对一帧做 YOLO 检出。window 为帧像素坐标 (x, y, width, height) 的识别区子窗口
+/// （固定居中、每维上限 640，见 centered_scan_window）；None 表示整幅送检
+/// （小分辨率视频帧与上传图片：角落的条码也不能漏）。
 fn predict_frame(
     model: &mut YOLOModel,
     frame: &RgbFrame,
-    scan_window: Option<ScanWindow>,
+    window: Option<(u32, u32, u32, u32)>,
 ) -> Result<Vec<BarcodeDetection>, String> {
-    // 在共享帧缓冲上建零拷贝视图：有扫码窗口时只拷贝窗口大小的像素，不再 clone 整帧。
+    // 在共享帧缓冲上建零拷贝视图：有识别区时只拷贝窗口大小的像素，不再 clone 整帧。
     let view = ImageBuffer::<Rgb<u8>, Arc<[u8]>>::from_raw(
         frame.width,
         frame.height,
@@ -482,11 +550,9 @@ fn predict_frame(
     )
     .ok_or_else(|| "RGB 帧大小与分辨率不匹配".to_string())?;
 
-    // 推理前裁剪预先配置的固定扫码子窗口（相对比例按当前帧真实分辨率换算），
-    // 解决高分辨率下条码像素偏小漏检；未配置时整幅画面送入 YOLO。
-    let (input, origin) = match scan_window {
-        Some(window) => {
-            let (x, y, width, height) = window.resolve(frame.width, frame.height);
+    // 高分辨率下条码像素偏小易漏检，只把识别区子窗口送入 YOLO；小分辨率整幅送检。
+    let (input, origin) = match window {
+        Some((x, y, width, height)) => {
             let cropped = image::imageops::crop_imm(&view, x, y, width, height).to_image();
             (DynamicImage::ImageRgb8(cropped), [x as f32, y as f32])
         }
@@ -539,6 +605,39 @@ fn predict_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 端到端：上传 PNG 字节 → YOLO 全图检出 → ROI 解码出文本。
+    /// 依赖本地模型文件，缺失时跳过（CI 无模型环境不因此失败）。
+    #[test]
+    fn scan_still_image_smoke() {
+        use super::super::decoder::test_util::i25_image;
+        use image::ImageFormat;
+        use std::io::Cursor;
+        if !resolve_model_path("models/barcode-yolo.onnx").is_file() {
+            eprintln!("跳过端到端扫描测试：未找到 barcode-yolo.onnx");
+            return;
+        }
+        let mut canvas = RgbImage::from_pixel(640, 480, image::Rgb([255, 255, 255]));
+        image::imageops::overlay(&mut canvas, &i25_image("12345670", 4, 96), 120, 200);
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(canvas)
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        let request = MonitorRequest {
+            model_path: "models/barcode-yolo.onnx".into(),
+            confidence: 0.25,
+            iou: 0.45,
+        };
+        let result = scan_still_image(&request, &png).unwrap();
+        assert_eq!((result.width, result.height), (640, 480));
+        let detection = result
+            .detections
+            .iter()
+            .find(|detection| detection.text.is_some())
+            .expect("YOLO 应检出且 ROI 应解码出合成 I25 条码");
+        assert_eq!(detection.text.as_deref(), Some("12345670"));
+        assert_eq!(detection.format.as_deref(), Some("I25"));
+    }
 
     fn detection_with_conf(xyxy: [f32; 4], confidence: f32) -> BarcodeDetection {
         BarcodeDetection::from_xyxy(xyxy, confidence, 7, "qr".into(), 200, 200)
@@ -730,19 +829,14 @@ mod tests {
         assert_eq!(associated[1].1, None);
     }
 
-    // ---- scan_window 坐标映射 ----
+    // ---- 识别区坐标映射 ----
 
     #[test]
     fn scan_window_detection_maps_back_to_full_frame() {
-        let window = ScanWindow {
-            x: 0.25,
-            y: 0.5,
-            width: 0.5,
-            height: 0.5,
-        };
-        let (x, y, width, height) = window.resolve(800, 600);
-        assert_eq!((x, y, width, height), (200, 300, 400, 300));
-        let origin = [x as f32, y as f32];
+        // 800×600 帧的居中识别区：宽超 640 → (80, 0, 640, 600)。
+        let window = centered_scan_window(800, 600).expect("800×600 应裁剪识别区");
+        assert_eq!(window, (80, 0, 640, 600));
+        let origin = [window.0 as f32, window.1 as f32];
         // 窗口内检出框 (10, 20, 110, 120)，加原点偏移映射回原图。
         let detection = BarcodeDetection::from_xyxy(
             [
@@ -757,8 +851,8 @@ mod tests {
             800,
             600,
         );
-        assert_eq!(detection.x, 210.0);
-        assert_eq!(detection.y, 320.0);
+        assert_eq!(detection.x, 90.0);
+        assert_eq!(detection.y, 20.0);
         assert_eq!(detection.width, 100.0);
         assert_eq!(detection.height, 100.0);
     }

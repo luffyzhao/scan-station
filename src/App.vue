@@ -6,14 +6,21 @@ import CameraStage from "./components/CameraStage.vue";
 import SourcePanel from "./components/SourcePanel.vue";
 import RecordPanel from "./components/RecordPanel.vue";
 import MonitorPanel from "./components/MonitorPanel.vue";
+import ImageScanPanel from "./components/ImageScanPanel.vue";
 import DetectionTable from "./components/DetectionTable.vue";
-import PipelineMetrics from "./components/PipelineMetrics.vue";
 import { useCamera } from "./composables/useCamera";
 import { useMonitor } from "./composables/useMonitor";
+import { useImageScan } from "./composables/useImageScan";
 
 // 组合根：状态全部来自 composable，模板只做组件组装。
 const camera = useCamera();
 const monitor = useMonitor(camera);
+// 图片扫码复用监听面板的模型配置（路径/置信度/IoU）。
+const imageScan = useImageScan({
+  modelPath: monitor.monitorModelPath,
+  confidence: monitor.monitorConfidence,
+  iou: monitor.monitorIou,
+});
 
 const canStartRecording = computed(
   () => camera.cameraOpen.value && camera.status.value?.state === "capturing",
@@ -50,11 +57,11 @@ const stageDeviceName = computed(
           :format-label="camera.formatLabel.value"
           :frame-text="camera.frameText.value"
           :last-inference-text="monitor.lastInferenceText.value"
-          :scan-window="monitor.scanWindow.value"
+          :captured-frames="camera.status.value?.capturedFrames ?? 0"
+          :encoded-frames="camera.status.value?.encodedFrames ?? 0"
+          :dropped-frames="camera.status.value?.droppedFrames ?? 0"
           :show-scan-window="monitor.showScanWindow.value"
-          :scan-window-locked="monitor.monitorConfigLocked.value"
           @open="camera.openCamera"
-          @update:scan-window="monitor.scanWindow.value = $event"
         />
 
         <aside class="app-panel app-controls" aria-label="摄像头控制台">
@@ -93,7 +100,6 @@ const stageDeviceName = computed(
             v-model:model-path="monitor.monitorModelPath.value"
             v-model:confidence="monitor.monitorConfidence.value"
             v-model:iou="monitor.monitorIou.value"
-            v-model:scan-window="monitor.scanWindow.value"
             :monitor-running="monitor.monitorRunning.value"
             :monitor-state-text="monitor.monitorStateText.value"
             :monitor-config-locked="monitor.monitorConfigLocked.value"
@@ -109,21 +115,26 @@ const stageDeviceName = computed(
             :show-scan-window="monitor.showScanWindow.value"
             @start="monitor.startMonitoring"
             @stop="monitor.stopMonitoring"
-            @reset-scan-window="monitor.resetScanWindow"
+          />
+          <ImageScanPanel
+            :preview-url="imageScan.previewUrl.value"
+            :file-name="imageScan.fileName.value"
+            :scanning="imageScan.scanning.value"
+            :result="imageScan.result.value"
+            :error-message="imageScan.errorMessage.value"
+            :detections="imageScan.detections.value"
+            :decoded-count="imageScan.decodedCount.value"
+            :can-rescan="imageScan.canRescan.value"
+            @pick="imageScan.scanFile"
+            @rescan="imageScan.rescan"
           />
         </aside>
       </div>
 
-      <section class="app-panel app-details" aria-label="检测与采集详情">
+      <section class="app-panel app-details" aria-label="检测详情">
         <DetectionTable
           :detections="monitor.monitorDetections.value"
           :monitor-running="monitor.monitorRunning.value"
-        />
-        <PipelineMetrics
-          :captured-frames="camera.status.value?.capturedFrames ?? 0"
-          :encoded-frames="camera.status.value?.encodedFrames ?? 0"
-          :dropped-frames="camera.status.value?.droppedFrames ?? 0"
-          :dropped-rate="camera.droppedRate.value"
         />
       </section>
       <p class="app-note"><span>预览叠加检测框；MP4 始终保留原始画面。</span><span>状态每秒自动更新 · 关闭页面时自动关闭摄像头</span></p>

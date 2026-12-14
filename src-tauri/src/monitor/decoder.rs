@@ -1,3 +1,4 @@
+use super::rectify::{RectifyInfo, RectifyOptions, rectify_with_info};
 use super::types::RgbFrame;
 use image::GrayImage;
 use image::imageops::{FilterType, resize};
@@ -19,8 +20,10 @@ pub const QUIET_ZONE_RATIO: f32 = 0.10;
 const MIN_DECODE_WIDTH: u32 = 120;
 /// 最大放大倍数。
 const MAX_SCALE: u32 = 4;
-/// 模糊判定阈值：ROI 灰度水平梯度均值低于该值视为糊帧，跳过无意义的放大重试。
+/// 模糊判定阈值：ROI 灰度水平梯度均值低于该值视为糊帧，跳过无意义的放大/旋正重试。
 const BLUR_GRADIENT_THRESHOLD: f32 = 3.0;
+/// 小于该倾角（度）不做旋正：零角度时 rectify 仍会剥边/裁内容，纯属无谓损伤。
+const DESKEW_MIN_ANGLE_DEG: f32 = 0.3;
 const DUPLICATE_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -35,12 +38,16 @@ pub struct DecodedBarcode {
 /// 只启用模型类别对应的码制，开启位置跟踪与未解码区域重试。
 pub struct RoiDecoder {
     scanner: Scanner,
-    /// 开发调试：识别成功的 ROI 灰度图保存目录；None = 不保存。
+    /// 开发调试：识别成功的灰度图保存目录；None = 不保存。
     debug_dir: Option<PathBuf>,
     debug_seq: u64,
     /// 逐 Track 的多帧平均状态：条码静止（ROI 逐帧不变）时累积灰度，
     /// 压掉热敏打印抖动与读出噪声；解码成功即清除。
     avg_states: HashMap<u64, AvgState>,
+    /// 最近一次 zedbar 成功解码时实际扫描的灰度图及其尺寸。
+    /// 可能是横向放大图（2×/4×）或多帧平均图，不是原始 YOLO ROI；
+    /// 仅 debug_dir 启用时填充，供 save_debug_roi 原样落盘。
+    last_decoded_image: Option<(Vec<u8>, u32, u32)>,
 }
 
 /// 多帧平均累积窗口：集满 AVG_FRAMES 帧后产出一张平均图并重开窗口。
@@ -106,17 +113,20 @@ fn config_with(symbols: &[SymbolType]) -> DecoderConfig {
     config.position_tracking(true).retry_undecoded_regions(true)
 }
 
-/// 解码失败：tag 是调试图文件名用的 ASCII 标签，message 展示在 UI。
+/// 解码失败：tag 是调试图文件名用的 ASCII 标签，message 展示在 UI，
+/// image 是 zedbar 最后一次实际扫描却没解出的画面（仅 debug 落盘时填充）。
 struct DecodeFailure {
     tag: &'static str,
     message: String,
+    image: Option<(Vec<u8>, u32, u32)>,
 }
 
 impl DecodeFailure {
-    fn new(tag: &'static str, message: &str) -> Self {
+    fn new(tag: &'static str, message: &str, image: Option<(Vec<u8>, u32, u32)>) -> Self {
         Self {
             tag,
             message: message.into(),
+            image,
         }
     }
 }
@@ -149,6 +159,7 @@ impl RoiDecoder {
             debug_dir: debug_dir_from_env(),
             debug_seq: 0,
             avg_states: HashMap::new(),
+            last_decoded_image: None,
         }
     }
 
@@ -160,6 +171,7 @@ impl RoiDecoder {
             debug_dir: None,
             debug_seq: 0,
             avg_states: HashMap::new(),
+            last_decoded_image: None,
         }
     }
 
@@ -183,24 +195,31 @@ impl RoiDecoder {
                 Ok(decoded)
             }
             Err(failure) => {
+                // 失败图取自 zedbar 最后一次实际扫描的输入（可能已横向放大），而非原始
+                // YOLO ROI；先取走，避免下面多帧平均重试再把快照覆盖掉。
+                let failed_image = failure.image;
                 let (save_due, averaged) = self.accumulate(track_id, roi, &gray);
                 if let Some(avg) = averaged {
                     // 平均后再轻糊一层：压掉残余斑点（尤其静区），否则残余噪声会被当成假条。
                     let attempt = GrayImage::from_raw(width, height, avg)
                         .map(|image| gaussian_blur_f32(&image, 0.6));
                     if let Some(attempt) = attempt {
-                        if let Ok(decoded) = self.try_decode(attempt.as_raw(), width, height, origin) {
-                            self.avg_states.remove(&track_id);
-                            return Ok(decoded);
+                        match self.try_decode(attempt.as_raw(), width, height, origin) {
+                            Ok(decoded) => {
+                                self.avg_states.remove(&track_id);
+                                return Ok(decoded);
+                            }
+                            // 平均帧也失败：存 zedbar 实际扫描并失败的那张（可能同样被放大过）。
+                            Err(avg_failure) => {
+                                self.save_debug_failure(track_id, "avg", avg_failure.image);
+                            }
                         }
-                        // 平均帧也失败：每个窗口存一张，便于排查"平均后还差多少"。
-                        self.save_debug_failure(track_id, "avg", attempt.as_raw(), width, height);
                     }
                 }
                 // 原始失败帧节流落盘：第 1 帧必存，之后每 10 帧一张
                 //（Track 不再因失败被删，不节流会刷爆磁盘）。
                 if save_due {
-                    self.save_debug_failure(track_id, failure.tag, &gray, width, height);
+                    self.save_debug_failure(track_id, failure.tag, failed_image);
                 }
                 Err(failure.message)
             }
@@ -251,6 +270,52 @@ impl RoiDecoder {
         (save_due, averaged)
     }
 
+    /// zedbar 本次实际扫描的输入图快照：只有调试落盘开启时才拷贝。
+    fn failure_snapshot(
+        &self,
+        gray: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Option<(Vec<u8>, u32, u32)> {
+        self.debug_dir
+            .as_ref()
+            .map(|_| (gray.to_vec(), width, height))
+    }
+
+    /// 用整套 rectify 流程回正 ROI：剥边框 → 投影方差估角 → 旋转扩画布 → 内容裁剪。
+    /// 灰图转成 RGBA 三通道送入；倾角过小时跳过（rectify 仍会剥边/裁剪，无谓损伤）。
+    /// 返回回正后的灰图与位置变换，供把 bounds 还原到原 ROI。
+    fn deskew(gray: &[u8], width: u32, height: u32) -> Option<(GrayImage, RectifyInfo)> {
+        let rgba = image::RgbaImage::from_fn(width, height, |x, y| {
+            let value = gray[(y as usize * width as usize) + x as usize];
+            image::Rgba([value, value, value, 255])
+        });
+        let result = rectify_with_info(&rgba, &RectifyOptions::default());
+        if result.info.angle_deg.abs() < DESKEW_MIN_ANGLE_DEG {
+            return None;
+        }
+        let (rw, rh) = result.image.dimensions();
+        let out = GrayImage::from_fn(rw, rh, |x, y| {
+            image::Luma([result.image.get_pixel(x, y)[0]])
+        });
+        Some((out, result.info))
+    }
+
+    /// 把回正图上解出的 bounds 还原到原 ROI 坐标，再映射到全帧。
+    /// scale 是回正后额外横向放大的倍数（1.0 = 没放大）。
+    fn map_deskewed(
+        decoded: DecodedBarcode,
+        info: &RectifyInfo,
+        origin: [f32; 2],
+        scale: f32,
+    ) -> DecodedBarcode {
+        let mut decoded = map_bounds(decoded, [0.0, 0.0], 1.0 / scale, 1.0);
+        decoded.bounds = decoded
+            .bounds
+            .map(|bounds| info.map_bounds_back(bounds));
+        map_bounds(decoded, origin, 1.0, 1.0)
+    }
+
     fn try_decode(
         &mut self,
         gray: &[u8],
@@ -258,21 +323,81 @@ impl RoiDecoder {
         height: u32,
         origin: [f32; 2],
     ) -> Result<DecodedBarcode, DecodeFailure> {
+        // ① 原尺寸 1× 直接扫（正条码走这条，零额外开销）。
         if let Some(decoded) = self.scan_gray(gray, width, height) {
             return Ok(map_bounds(decoded, origin, 1.0, 1.0));
         }
 
-        // 糊帧不做无意义放大：放大只会放大模糊，不会改变解码结果。
-        if is_blurry(gray, width, height) {
-            return Err(DecodeFailure::new("blurry", "画面模糊，跳过一次解码"));
+        let blurry = is_blurry(gray, width, height);
+        let scale = if blurry { 1 } else { adaptive_scale(width) };
+
+        // ② 只横着放大：条码信息全在横向条空里，纵向放大纯属浪费算力。
+        if scale > 1 {
+            if let Some(image) = GrayImage::from_raw(width, height, gray.to_vec()) {
+                let scaled = resize(
+                    &image,
+                    width.saturating_mul(scale),
+                    height,
+                    FilterType::CatmullRom,
+                );
+                let (sw, sh) = scaled.dimensions();
+                if let Some(decoded) = self.scan_gray(scaled.as_raw(), sw, sh) {
+                    return Ok(map_bounds(decoded, origin, 1.0 / scale as f32, 1.0));
+                }
+            }
         }
-        // 只横着放大：条码信息全在横向条空里，纵向放大纯属浪费算力。
-        let scale = adaptive_scale(width);
-        if scale <= 1 {
-            return Err(DecodeFailure::new("nodecode", "未识别到可解码条码"));
+
+        // ③ 剥边框 + 估倾角 + 回正 + 重扫：糊帧连边缘都看不清，回正只会放大噪声，跳过。
+        if !blurry {
+            if let Some((deskewed, info)) = Self::deskew(gray, width, height) {
+                let (dw, dh) = deskewed.dimensions();
+                if let Some(decoded) = self.scan_gray(deskewed.as_raw(), dw, dh) {
+                    return Ok(Self::map_deskewed(decoded, &info, origin, 1.0));
+                }
+                // 回正后仍可能因横向分辨率不足失败，再放大一次。
+                if scale > 1 {
+                    let scaled = resize(
+                        &deskewed,
+                        dw.saturating_mul(scale),
+                        dh,
+                        FilterType::CatmullRom,
+                    );
+                    let (sw, sh) = scaled.dimensions();
+                    if let Some(decoded) = self.scan_gray(scaled.as_raw(), sw, sh) {
+                        return Ok(Self::map_deskewed(
+                            decoded, &info, origin, 1.0 / scale as f32,
+                        ));
+                    }
+                    // 快照是 zedbar 最后一次实际扫描的「回正 + 放大」图。
+                    return Err(DecodeFailure::new(
+                        "deskew-scaled",
+                        "回正放大后仍未识别到条码",
+                        self.failure_snapshot(scaled.as_raw(), sw, sh),
+                    ));
+                }
+                // 快照是 zedbar 最后一次实际扫描的回正图。
+                return Err(DecodeFailure::new(
+                    "deskew",
+                    "回正后仍未识别到条码",
+                    self.failure_snapshot(deskewed.as_raw(), dw, dh),
+                ));
+            }
+        }
+
+        // 全部重试失败：按原因归类，快照用 zedbar 最后一次实际扫描的输入。
+        if blurry {
+            return Err(DecodeFailure::new(
+                "blurry",
+                "画面模糊，跳过一次解码",
+                self.failure_snapshot(gray, width, height),
+            ));
         }
         let Some(image) = GrayImage::from_raw(width, height, gray.to_vec()) else {
-            return Err(DecodeFailure::new("badbuf", "ROI 灰度缓冲大小不匹配"));
+            return Err(DecodeFailure::new(
+                "badbuf",
+                "ROI 灰度缓冲大小不匹配",
+                self.failure_snapshot(gray, width, height),
+            ));
         };
         let scaled = resize(
             &image,
@@ -280,26 +405,22 @@ impl RoiDecoder {
             height,
             FilterType::CatmullRom,
         );
-        let (scaled_width, scaled_height) = scaled.dimensions();
-        self.scan_gray(scaled.as_raw(), scaled_width, scaled_height)
-            .map(|decoded| map_bounds(decoded, origin, 1.0 / scale as f32, 1.0))
-            .ok_or_else(|| DecodeFailure::new("nodecode", "未识别到可解码条码"))
+        let (sw, sh) = scaled.dimensions();
+        Err(DecodeFailure::new(
+            "nodecode",
+            "未识别到可解码条码",
+            self.failure_snapshot(scaled.as_raw(), sw, sh),
+        ))
     }
 
-    /// 开发调试：把识别成功的 ROI 灰度图（解码器实际看到的画面）保存为 PNG，
-    /// 仅在 debug_dir 启用时生效；文件名带自增序号，排序即时间序。
-    pub(crate) fn save_debug_roi(
-        &mut self,
-        frame: &RgbFrame,
-        roi: (u32, u32, u32, u32),
-        track_id: u64,
-        decoded: &DecodedBarcode,
-    ) {
-        if self.debug_dir.is_none() {
+    /// 开发调试：把 zedbar 成功解码时实际扫描的灰度图保存为 PNG。
+    /// 图来自 scan_gray 成功瞬间的缓存，可能是横向放大图（2×/4×）或多帧平均图，
+    /// 而非原始 YOLO ROI——落盘内容即解码器真正看到的画面。
+    /// 仅在 debug_dir 启用且本轮有成功解码时生效；文件名带自增序号，排序即时间序。
+    pub(crate) fn save_debug_roi(&mut self, track_id: u64, decoded: &DecodedBarcode) {
+        let Some((gray, width, height)) = self.last_decoded_image.take() else {
             return;
-        }
-        let (x, y, width, height) = roi;
-        let gray = gray_roi(frame, x, y, width, height);
+        };
         let text: String = decoded
             .text
             .chars()
@@ -321,8 +442,18 @@ impl RoiDecoder {
     }
 
     /// 解码失败帧落盘：t{id}_FAIL-{tag}.png（糊帧/未识别等）。
-    fn save_debug_failure(&mut self, track_id: u64, tag: &str, gray: &[u8], width: u32, height: u32) {
-        self.write_debug_png(gray, width, height, format!("t{track_id}_FAIL-{tag}"));
+    /// image 是 zedbar 最后一次实际扫描的输入（可能是横向放大图或多帧平均图），
+    /// 而非原始 YOLO ROI；未启用调试目录时 image 为 None，直接跳过。
+    fn save_debug_failure(
+        &mut self,
+        track_id: u64,
+        tag: &str,
+        image: Option<(Vec<u8>, u32, u32)>,
+    ) {
+        let Some((gray, width, height)) = image else {
+            return;
+        };
+        self.write_debug_png(&gray, width, height, format!("t{track_id}_FAIL-{tag}"));
     }
 
     fn write_debug_png(&mut self, gray: &[u8], width: u32, height: u32, name: String) {
@@ -341,7 +472,8 @@ impl RoiDecoder {
 
     fn scan_gray(&mut self, gray: &[u8], width: u32, height: u32) -> Option<DecodedBarcode> {
         let mut image = ZedbarImage::from_gray(gray, width, height).ok()?;
-        self.scanner
+        let decoded = self
+            .scanner
             .scan(&mut image)
             .into_symbols()
             .into_iter()
@@ -360,7 +492,13 @@ impl RoiDecoder {
                     format: format!("{:?}", symbol.symbol_type()),
                     bounds,
                 })
-            })
+            });
+        // 解码成功时记下 zedbar 实际看到的画面（可能是放大/平均后的图），
+        // 供 debug 落盘；关闭落盘时不拷贝，避免每次成功都白拷一张图。
+        if decoded.is_some() && self.debug_dir.is_some() {
+            self.last_decoded_image = Some((gray.to_vec(), width, height));
+        }
+        decoded
     }
 }
 
@@ -678,6 +816,117 @@ mod tests {
             .collect();
         assert_eq!(names.len(), 1);
         assert!(names[0].contains("t7_FAIL-blurry"), "unexpected file: {}", names[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_decode_saves_the_image_zedbar_actually_scanned() {
+        let dir = std::env::temp_dir().join(format!("ws-debug-fail-scaled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 60px 宽 < 120 → 1× 失败后横向放大 2× 再试；
+        // 1:1 交错条纹梯度很高（不会判糊），但宽窄比不构成任何有效码字。
+        let (width, height) = (60u32, 64u32);
+        let mut rgb = RgbImage::from_pixel(width, height, image::Rgb([128, 128, 128]));
+        for row in 0..height {
+            for column in (0..width).step_by(2) {
+                rgb.put_pixel(column, row, image::Rgb([255, 255, 255]));
+            }
+        }
+        let frame = frame_from_rgb(rgb);
+        let mut decoder = RoiDecoder::for_test();
+        decoder.debug_dir = Some(dir.clone());
+        assert!(decoder.decode_roi(&frame, (0, 0, width, height), 9).is_err());
+        // 首帧必存原始失败图；窗口未满 6 帧，此时还没有 avg 图。
+        let files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "unexpected files: {files:?}");
+        let saved = image::open(&files[0]).unwrap();
+        assert_eq!(
+            (saved.width(), saved.height()),
+            (width * 2, height),
+            "失败图应是 zedbar 实际扫描的放大图，而不是原始 1× ROI"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 把条码顺时针倾斜 tilt，返回同尺寸的 RGB 图和对应灰度缓冲。
+    fn tilted_barcode(digits: &str, narrow: u32, bar_height: u32, tilt_deg: f32) -> (RgbImage, Vec<u8>) {
+        use imageproc::geometric_transformations::{Border, Interpolation, rotate_about_center};
+        let base = i25_image(digits, narrow, bar_height);
+        let tilted = rotate_about_center(
+            &base,
+            tilt_deg.to_radians(),
+            Interpolation::Nearest,
+            Border::Constant(image::Rgb([255u8, 255, 255])),
+        );
+        let gray = image::DynamicImage::ImageRgb8(tilted.clone()).to_luma8();
+        (tilted, gray.into_raw())
+    }
+
+    /// rectify 集成测试：倾斜条码经 deskew 后 zedbar 能读出原文本，
+    /// 且 bounds 能被 RectifyInfo 还原到接近原 ROI 的位置。
+    #[test]
+    fn deskewed_roi_becomes_decodable_and_bounds_map_back() {
+        let (_, gray) = tilted_barcode("12345670", 3, 96, 12.0);
+        let (width, height) = i25_image("12345670", 3, 96).dimensions();
+        let (deskewed, info) = RoiDecoder::deskew(&gray, width, height).unwrap();
+        assert!(info.angle_deg > 0.0, "顺时针倾斜应估出正角度");
+        let (dw, dh) = deskewed.dimensions();
+        let mut decoder = RoiDecoder::for_test();
+        // 回正后按 1× 直接扫，zedbar 必须能读出原文本。
+        let decoded = decoder
+            .scan_gray(deskewed.as_raw(), dw, dh)
+            .expect("回正后的 ROI 应可解码");
+        assert_eq!(decoded.text, "12345670");
+        // bounds 还原后应落在原 ROI 范围内（允许少量插值/裁剪误差）。
+        if let Some(bounds) = decoded.bounds {
+            let mapped = info.map_bounds_back(bounds);
+            assert!(mapped[0] >= -2.0 && mapped[1] >= -2.0, "mapped={mapped:?}");
+            assert!(
+                mapped[2] <= width as f32 + 2.0 && mapped[3] <= height as f32 + 2.0,
+                "mapped={mapped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_tilted_decode_saves_deskewed_image() {
+        use imageproc::geometric_transformations::{Border, Interpolation, rotate_about_center};
+        let dir = std::env::temp_dir().join(format!("ws-debug-deskew-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 白底 + 居中的 1:1 黑条纹块：四周留白让凸包能反映倾角，中央梯度够高（不判糊），
+        // 但宽窄比 1:1 不构成任何有效码字，zedbar 必定解不出。倾斜 12°。
+        let (width, height) = (120u32, 96u32);
+        let mut base = RgbImage::from_pixel(width, height, image::Rgb([255, 255, 255]));
+        for row in 16..(height - 16) {
+            for column in (16..(width - 16)).step_by(2) {
+                base.put_pixel(column, row, image::Rgb([0, 0, 0]));
+            }
+        }
+        let tilted = rotate_about_center(
+            &base,
+            12.0f32.to_radians(),
+            Interpolation::Nearest,
+            Border::Constant(image::Rgb([255u8, 255, 255])),
+        );
+        let frame = frame_from_rgb(tilted);
+        let mut decoder = RoiDecoder::for_test();
+        decoder.debug_dir = Some(dir.clone());
+        assert!(decoder.decode_roi(&frame, (0, 0, width, height), 11).is_err());
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names.len(), 1, "unexpected files: {names:?}");
+        assert!(
+            names[0].contains("t11_FAIL-deskew"),
+            "失败图应来自旋正分支: {}",
+            names[0]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

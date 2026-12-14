@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import type { Operation, ScanWindow } from "../types";
+import type { Operation } from "../types";
 
-// 条码监听面板：模型参数、识别区数值、YOLO/ROI 统计与启停。
+// 条码监听面板：模型参数、YOLO/ROI 统计与启停。识别区固定居中 640×640，无需配置。
 const props = defineProps<{
   monitorRunning: boolean;
   monitorStateText: string;
@@ -17,19 +17,11 @@ const props = defineProps<{
   lastError?: string | null;
   showScanWindow: boolean;
 }>();
-const emit = defineEmits<{ start: []; stop: []; resetScanWindow: [] }>();
+const emit = defineEmits<{ start: []; stop: [] }>();
 
 const modelPath = defineModel<string>("modelPath", { required: true });
 const confidence = defineModel<number>("confidence", { required: true });
 const iou = defineModel<number>("iou", { required: true });
-const scanWindow = defineModel<ScanWindow>("scanWindow", { required: true });
-
-/** 数值输入夹取到 0~1；x+width 的合法性由启动监听前统一 sanitize。 */
-function updateWindow(field: keyof ScanWindow, event: Event) {
-  const value = Number((event.target as HTMLInputElement).value);
-  if (!Number.isFinite(value)) return;
-  scanWindow.value = { ...scanWindow.value, [field]: Math.min(1, Math.max(0, value)) };
-}
 </script>
 
 <template>
@@ -43,15 +35,7 @@ function updateWindow(field: keyof ScanWindow, event: Event) {
       <div class="app-field"><label for="monitor-confidence">置信度阈值</label><input id="monitor-confidence" v-model.number="confidence" type="number" min="0" max="1" step="0.05" :disabled="monitorConfigLocked"></div>
       <div class="app-field"><label for="monitor-iou">IoU 阈值</label><input id="monitor-iou" v-model.number="iou" type="number" min="0" max="1" step="0.05" :disabled="monitorConfigLocked"></div>
     </div>
-    <template v-if="showScanWindow">
-      <div class="app-monitor-params app-scan-params">
-        <div class="app-field"><label for="scan-window-x">识别区 X</label><input id="scan-window-x" type="number" min="0" max="1" step="0.01" :value="scanWindow.x" :disabled="monitorConfigLocked" @change="updateWindow('x', $event)"></div>
-        <div class="app-field"><label for="scan-window-y">识别区 Y</label><input id="scan-window-y" type="number" min="0" max="1" step="0.01" :value="scanWindow.y" :disabled="monitorConfigLocked" @change="updateWindow('y', $event)"></div>
-        <div class="app-field"><label for="scan-window-width">识别区宽</label><input id="scan-window-width" type="number" min="0" max="1" step="0.01" :value="scanWindow.width" :disabled="monitorConfigLocked" @change="updateWindow('width', $event)"></div>
-        <div class="app-field"><label for="scan-window-height">识别区高</label><input id="scan-window-height" type="number" min="0" max="1" step="0.01" :value="scanWindow.height" :disabled="monitorConfigLocked" @change="updateWindow('height', $event)"></div>
-      </div>
-      <button class="app-button app-button-ghost app-button-full" type="button" :disabled="monitorConfigLocked" @click="emit('resetScanWindow')">重置识别区</button>
-    </template>
+    <p v-if="showScanWindow" class="app-scan-hint">识别区固定居中，每维上限 640px；小分辨率整幅送检。</p>
     <div class="app-monitor-stats" aria-label="监听处理统计">
       <span>模式 <strong>{{ modeText }}</strong></span><span>YOLO <strong>{{ inferenceFrames }}</strong></span><span>ROI <strong>{{ roiFrames }}</strong></span><span>跳过 <strong>{{ yoloSkipped }}</strong></span>
     </div>
@@ -70,7 +54,7 @@ function updateWindow(field: keyof ScanWindow, event: Event) {
 .app-monitor-state.is-running i { background: var(--color-primary); }
 .app-monitor-params { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-2h); }
 .app-monitor-params input { font-family: var(--font-mono); }
-.app-scan-params { margin-top: var(--space-1); }
+.app-scan-hint { margin: var(--space-1) 0 0; color: var(--color-ink-3); font-size: var(--text-xs); }
 .app-monitor-stats { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-3); margin-block: var(--space-2); color: var(--color-ink-3); font: 500 var(--text-xs)/1.4 var(--font-mono); }
 .app-monitor-stats strong { margin-left: var(--space-1); color: var(--color-ink-2); font-weight: 500; }
 .app-monitor-bottom { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }

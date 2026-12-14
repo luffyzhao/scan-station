@@ -37,6 +37,17 @@ zedbar = { version = "0.7.0", default-features = false, features = ["image", "ea
 [profile.dev.build-override]
 opt-level = 2
 
+# 自身代码保持 opt-level 0（编译快），但依赖按 opt-level 3 编译：
+# nokhwa 的 MJPEG/YUYV→RGB 解码与 image 的 JPEG/resize 都是纯 Rust 逐像素循环，
+# opt-level 0 下 1080p 每帧耗时远超 30fps 的 33ms 预算，回调队列（容量 4）溢出即持续丢帧。
+[profile.dev.package."*"]
+opt-level = 3
+
+# 泛型函数的单态化发生在本 crate（调用方），只优化依赖不够。
+# 单独给本 crate 开 O3，验证 decode/resize 的真实成本。
+[profile.dev.package.luffy-workstation]
+opt-level = 3
+
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
 codegen-units = 1
@@ -44,3 +55,8 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+
+# 与 dev 同理：ffmpeg-sys/bindgen 的 build script 在 O0 下 Windows 会栈溢出。
+# build-override 只影响 build script 与 proc-macro 的编译，不改变最终产物优化级别。
+[profile.release.build-override]
+opt-level = 2

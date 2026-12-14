@@ -1,5 +1,5 @@
 use crate::camera::{self, CameraManager, CameraStatus, OpenCameraRequest, RecordingResult};
-use crate::monitor::{MonitorRequest, MonitorStatus};
+use crate::monitor::{ImageScanResult, MonitorRequest, MonitorStatus};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, State};
 
@@ -104,6 +104,16 @@ pub async fn stop_monitoring(manager: State<'_, ManagedCamera>) -> Result<(), St
         manager.stop_monitoring()
     })
     .await
+}
+
+/// 上传图片一次性扫码：不依赖摄像头与监听线程，
+/// 直接走 YOLO 全图检测 → ROI 解码流程并返回全部结果。
+#[tauri::command]
+pub async fn scan_image(
+    request: MonitorRequest,
+    image: Vec<u8>,
+) -> Result<ImageScanResult, String> {
+    run_blocking(move || crate::monitor::scan_still_image(&request, &image)).await
 }
 
 #[tauri::command]

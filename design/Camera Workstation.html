@@ -6,11 +6,11 @@
   ZONE 0 · 设计合同（Design Contract）—— 2026-12-11 冻结
 ════════════════════════════════════════════════════════════
   1. 站点地图 / 模块
-     nav(#console) → console（实时预览 / 设备参数 / 录制 / 条码监听 / 检测列表 / 采集管道）→ footer
+     nav(#console) → console（实时预览（内嵌采集指标 HUD）/ 设备参数 / 录制 / 条码监听 / 检测列表）→ footer
      sk-themes 为骨架级方案与密度切换，不属于业务导航。
 
   2. 信息架构
-     1440×900 桌面监控台；预览优先，左画面、右控制，下方为检测详情与管道健康。
+     1440×900 桌面监控台；预览优先，采集指标以悬浮标签内嵌预览画面顶部居中，左画面、右控制，检测列表通宽置于底部。
      默认完整运行态：CAM-01 在线、MP4 录制中、条码监听中。全部数据为本地模拟。
 
   3. 风格预设决策（用户选定 4 个，每预设一个独立方案）
@@ -250,6 +250,11 @@ body > [data-module][id] { scroll-margin-top: 88px; }
           </div>
           <div class="console-camera-tag console-live-only"><span>CAM 01</span><strong>LOGITECH C920</strong></div>
           <div class="console-recording-tag" data-recording-badge><span aria-hidden="true"></span>REC <b data-bind="timer-small">00:02:36</b></div>
+          <div class="console-metrics-tag console-live-only" aria-label="采集管道指标">
+            <span>已捕获<b data-bind="captured">12,840</b></span>
+            <span>已编码<b data-bind="encoded">12,836</b></span>
+            <span>已丢弃<b data-bind="dropped">4</b></span>
+          </div>
           <div class="console-detection-box console-box-a" data-detection-box>
             <span>BARCODE 01 · 98.7%</span><i></i><i></i><i></i><i></i>
           </div>
@@ -328,7 +333,7 @@ body > [data-module][id] { scroll-margin-top: 88px; }
       </aside>
     </div>
 
-    <section class="console-details" aria-label="检测与采集详情">
+    <section class="console-details" aria-label="检测详情">
       <div class="console-detections">
         <header class="console-detail-head"><div class="console-panel-title"><span>05</span><h2>检测列表</h2><b data-bind="detection-count">03</b></div><span class="console-code">最近一帧</span></header>
         <div class="console-table-wrap" data-detection-table>
@@ -342,15 +347,6 @@ body > [data-module][id] { scroll-margin-top: 88px; }
           </table>
         </div>
         <div class="console-no-detections" data-no-detections hidden><strong>暂无检测结果</strong><span>开启摄像头与条码监听后，检测数据会显示在这里。</span></div>
-      </div>
-      <div class="console-pipeline">
-        <header class="console-detail-head"><div class="console-panel-title"><span>06</span><h2>采集管道</h2></div><span class="console-code">1S REFRESH</span></header>
-        <div class="console-metrics">
-          <div><span>已捕获</span><strong data-bind="captured">12,840</strong><small>FRAMES</small></div>
-          <div><span>已编码</span><strong data-bind="encoded">12,836</strong><small>FRAMES</small></div>
-          <div><span>已丢弃</span><strong data-bind="dropped">4</strong><small>0.03%</small></div>
-        </div>
-        <p><span>RGB24</span><i></i><span>SWSCALE</span><i></i><span>LIBX264</span></p>
       </div>
     </section>
     <p class="console-note"><span>预览叠加检测框；MP4 始终保留原始画面。</span><span>停止录制后将完成编码器 drain 与文件封装。</span></p>
@@ -381,6 +377,9 @@ body > [data-module][id] { scroll-margin-top: 88px; }
   [data-module="console"] .console-stage-hud i:nth-child(4) { right: 0; bottom: 0; border-width: 0 1px 1px 0; }
   [data-module="console"] .console-camera-tag { position: absolute; top: var(--space-4); left: var(--space-4); display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-2h); border-radius: var(--radius-s); background: var(--color-overlay); color: var(--color-video-ink); font: 500 var(--text-xs)/1 var(--font-mono); }
   [data-module="console"] .console-camera-tag span { color: var(--color-primary); }
+  [data-module="console"] .console-metrics-tag { position: absolute; top: var(--space-4); left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: var(--space-2h); padding: var(--space-2) var(--space-2h); border-radius: var(--radius-s); background: var(--color-overlay); color: var(--color-video-ink); font: 500 var(--text-xs)/1 var(--font-mono); white-space: nowrap; }
+  [data-module="console"] .console-metrics-tag span { display: inline-flex; align-items: baseline; gap: var(--space-1); color: color-mix(in hsl, var(--color-video-ink) 62%, transparent); }
+  [data-module="console"] .console-metrics-tag b { color: var(--color-video-ink); font-weight: 600; font-variant-numeric: tabular-nums; }
   [data-module="console"] .console-recording-tag { position: absolute; top: var(--space-4); right: var(--space-4); display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-2h); border-radius: var(--radius-s); background: var(--color-overlay); color: var(--color-video-ink); font: 500 var(--text-xs)/1 var(--font-mono); }
   [data-module="console"] .console-recording-tag > span { width: 7px; height: 7px; border-radius: 50%; background: var(--color-danger); }
   [data-module="console"] .console-recording-tag b { font-weight: 500; font-variant-numeric: tabular-nums; }
@@ -444,8 +443,7 @@ body > [data-module][id] { scroll-margin-top: 88px; }
   [data-module="console"] .console-monitor-params input { font-family: var(--font-mono); }
   [data-module="console"] .console-monitor-bottom { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
   [data-module="console"] .console-monitor-bottom > span { color: var(--color-ink-3); font-size: var(--text-xs); }
-  [data-module="console"] .console-details { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(320px, 1fr); margin-top: var(--space-3); overflow: hidden; }
-  [data-module="console"] .console-detections { min-width: 0; border-right: var(--border-w) solid var(--color-line); }
+  [data-module="console"] .console-details { margin-top: var(--space-3); overflow: hidden; }
   [data-module="console"] .console-detail-head { min-height: 56px; padding-inline: var(--space-3); border-bottom: var(--border-w) solid var(--color-line); }
   [data-module="console"] .console-panel-title > b { display: inline-grid; place-items: center; min-width: 24px; height: 20px; padding-inline: var(--space-1); border-radius: var(--radius-s); background: var(--color-surface-2); color: var(--color-ink-2); font: 500 var(--text-xs)/1 var(--font-mono); }
   [data-module="console"] table { width: 100%; border-collapse: collapse; font-size: var(--text-xs); white-space: nowrap; }
@@ -461,14 +459,6 @@ body > [data-module][id] { scroll-margin-top: 88px; }
   [data-module="console"] .console-no-detections { display: flex; min-height: 160px; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-2); color: var(--color-ink-2); text-align: center; }
   [data-module="console"] .console-no-detections strong { font-size: var(--text-sm); }
   [data-module="console"] .console-no-detections span { color: var(--color-ink-3); font-size: var(--text-xs); }
-  [data-module="console"] .console-metrics { display: grid; grid-template-columns: repeat(3, 1fr); padding: var(--space-3); }
-  [data-module="console"] .console-metrics > div { display: flex; flex-direction: column; gap: var(--space-1); padding-left: var(--space-3); border-left: var(--border-w) solid var(--color-line); }
-  [data-module="console"] .console-metrics > div:first-child { padding-left: 0; border-left: 0; }
-  [data-module="console"] .console-metrics span { color: var(--color-ink-2); font-size: var(--text-xs); }
-  [data-module="console"] .console-metrics strong { font: 600 var(--text-lg)/1.3 var(--font-mono); font-variant-numeric: tabular-nums; }
-  [data-module="console"] .console-metrics small { color: var(--color-ink-3); font: var(--text-xs)/1 var(--font-mono); }
-  [data-module="console"] .console-pipeline > p { display: flex; align-items: center; justify-content: center; gap: var(--space-2); padding: 0 var(--space-3) var(--space-3); color: var(--color-ink-3); font: 500 var(--text-xs)/1 var(--font-mono); }
-  [data-module="console"] .console-pipeline > p i { flex: 1; max-width: 32px; height: 1px; background: var(--color-primary); }
   [data-module="console"] .console-note { display: flex; justify-content: space-between; gap: var(--space-4); padding: var(--space-2h) var(--space-1) 0; color: var(--color-ink-3); font-size: var(--text-xs); }
   [data-module="console"] .console-toast { position: fixed; right: 24px; bottom: 88px; z-index: 40; max-width: 420px; padding: var(--space-2h) var(--space-3); border: var(--border-w) solid var(--color-line); border-radius: var(--radius-m); background: var(--color-ink); color: var(--color-bg); box-shadow: var(--shadow-2); font-size: var(--text-sm); animation: console-toast 220ms cubic-bezier(.16,1,.3,1) both; }
   @keyframes console-enter { from { opacity: 0; transform: translateY(16px); } to { opacity: 1; transform: translateY(0); } }
@@ -479,8 +469,6 @@ body > [data-module][id] { scroll-margin-top: 88px; }
     [data-module="console"] .console-controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
     [data-module="console"] .console-control-section { border-right: var(--border-w) solid var(--color-line); border-bottom: 0; }
     [data-module="console"] .console-control-section:last-child { border-right: 0; }
-    [data-module="console"] .console-details { grid-template-columns: 1fr; }
-    [data-module="console"] .console-detections { border-right: 0; border-bottom: var(--border-w) solid var(--color-line); }
   }
   @media (max-width: 760px) {
     .sk-inner { padding-inline: var(--space-3); }
@@ -490,6 +478,7 @@ body > [data-module][id] { scroll-margin-top: 88px; }
     [data-module="console"] .console-camera-tag strong { display: none; }
     [data-module="console"] .console-detection-box > span { font-size: var(--text-xs); }
     [data-module="console"] .console-table-wrap { overflow-x: auto; }
+    [data-module="console"] .console-metrics-tag { display: none; }
     [data-module="console"] .console-note { flex-direction: column; gap: var(--space-1); }
     .sk-themes { top: auto; right: 12px; bottom: 12px; left: 12px; overflow-x: auto; transform: none; }
     .sk-themes-label { display: none; }

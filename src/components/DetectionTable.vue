@@ -13,7 +13,7 @@ const detectionCount = computed(() => String(props.detections.length).padStart(2
 
 <template>
   <div class="app-detections">
-    <header class="app-detail-head"><div class="app-panel-title"><span>05</span><h2>检测列表</h2><b>{{ detectionCount }}</b></div><span class="app-code">最近一帧</span></header>
+    <header class="app-detail-head"><div class="app-panel-title"><span>06</span><h2>检测列表</h2><b>{{ detectionCount }}</b></div><span class="app-code">最近一帧</span></header>
     <div v-if="detections.length" class="app-table-wrap">
       <table>
         <thead><tr><th>识别文本</th><th>格式</th><th>类别</th><th>置信度</th><th>位置 X / Y</th><th>尺寸 W × H</th><th>解码</th></tr></thead>

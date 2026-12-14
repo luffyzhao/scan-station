@@ -1,17 +1,15 @@
-import { computed, ref, watch } from "vue";
+import { computed, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import { DEFAULT_SCAN_WINDOW, type MonitorStatus, type ScanWindow } from "../types";
+import type { MonitorStatus } from "../types";
 import type { CameraContext } from "./useCamera";
 
-/** 条码监听：模型参数、识别区（scanWindow）、启动/停止与统计文本。 */
+/** 条码监听：模型参数、启动/停止与统计文本。识别区由后端固定为居中 640×640。 */
 export function useMonitor(camera: CameraContext) {
   const { status, cameraOpen, busy, operation, errorMessage, clearError, disposed } = camera;
 
   const monitorModelPath = ref("models/barcode-yolo.onnx");
   const monitorConfidence = ref(0.6);
   const monitorIou = ref(0.45);
-  /** 识别区（0~1 相对比例），供预览叠加层与监听面板共享。 */
-  const scanWindow = ref<ScanWindow>({ ...DEFAULT_SCAN_WINDOW });
 
   const monitorRunning = computed(() => status.value?.monitor.running ?? false);
   const monitorDetections = computed(() => status.value?.monitor.detections ?? []);
@@ -46,23 +44,6 @@ export function useMonitor(camera: CameraContext) {
     String(monitorDetections.value.length).padStart(2, "0"),
   );
 
-  function resetScanWindow() {
-    scanWindow.value = { ...DEFAULT_SCAN_WINDOW };
-  }
-
-  // 切换分辨率或重开摄像头时，识别区重置为默认中心区域。
-  watch([frameWidth, frameHeight], resetScanWindow);
-
-  /** 发出请求前把识别区夹取到合法范围（x+width <= 1），避免后端校验失败。 */
-  function sanitizedScanWindow(): ScanWindow {
-    const clamp01 = (value: number) => Math.min(1, Math.max(0, value));
-    const x = clamp01(scanWindow.value.x);
-    const y = clamp01(scanWindow.value.y);
-    const width = Math.min(clamp01(scanWindow.value.width), 1 - x);
-    const height = Math.min(clamp01(scanWindow.value.height), 1 - y);
-    return { x, y, width, height };
-  }
-
   async function startMonitoring() {
     if (busy.value || !cameraOpen.value || monitorRunning.value) return;
 
@@ -96,8 +77,6 @@ export function useMonitor(camera: CameraContext) {
           modelPath,
           confidence: monitorConfidence.value,
           iou: monitorIou.value,
-          // 低分辨率传 null，后端走整幅画面。
-          scanWindow: showScanWindow.value ? sanitizedScanWindow() : null,
         },
       });
       if (disposed.value) return;
@@ -130,7 +109,6 @@ export function useMonitor(camera: CameraContext) {
     monitorModelPath,
     monitorConfidence,
     monitorIou,
-    scanWindow,
     monitorRunning,
     monitorDetections,
     monitorConfigLocked,
@@ -141,7 +119,6 @@ export function useMonitor(camera: CameraContext) {
     frameWidth,
     frameHeight,
     showScanWindow,
-    resetScanWindow,
     startMonitoring,
     stopMonitoring,
   };

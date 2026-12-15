@@ -100,12 +100,14 @@ export interface InitProgress {
   detail: string;
 }
 
-/** 用户配置，启动时从 config.json 恢复；前端只回写 rtspUrl，监听参数只能手改配置文件。 */
+/** 用户配置，启动时从 config.json 恢复；前端只回写 rtspUrl，监听参数与 previewWidth 只能手改配置文件。 */
 export interface AppConfig {
   modelPath: string;
   confidence: number;
   iou: number;
   rtspUrl: string;
+  /** MJPEG 预览目标宽度：0 表示不缩放（原图直出），改后重启生效。 */
+  previewWidth: number;
 }
 
 /** 初始化报告：自检结论 + 缓存的设备列表，交给 Splash 展示。 */

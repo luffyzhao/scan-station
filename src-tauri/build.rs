@@ -8,6 +8,7 @@ fn main() {
 #[cfg(windows)]
 fn copy_ffmpeg_dlls() {
     use std::fs;
+    use std::io::ErrorKind;
     use std::path::PathBuf;
 
     let Ok(ffmpeg_dir) = std::env::var("FFMPEG_DIR") else {
@@ -47,9 +48,16 @@ fn copy_ffmpeg_dlls() {
             .file_name()
             .expect("FFmpeg DLL must have a file name");
         for destination in &destinations {
-            fs::copy(&source, destination.join(file_name)).unwrap_or_else(|error| {
+            let target = destination.join(file_name);
+            if let Err(error) = fs::copy(&source, &target) {
+                // 应用正在运行时 target/debug 里的 DLL 会被占用（Windows os error 32）。
+                // 旧 DLL 通常就是同一份，跳过即可；其它错误仍按构建失败处理。
+                if error.kind() == ErrorKind::PermissionDenied || error.raw_os_error() == Some(32) {
+                    eprintln!("DLL 被占用，跳过复制 {} -> {}", source.display(), target.display());
+                    continue;
+                }
                 panic!("failed to copy {}: {error}", source.display());
-            });
+            }
         }
     }
 }

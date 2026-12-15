@@ -152,7 +152,7 @@ function polygonPoints(detection: BarcodeDetection): string {
 .app-live-tag { padding: 2px 6px; border: 1px solid var(--color-primary); color: var(--color-accent-ink); font: 600 var(--text-xs)/1.4 var(--font-mono); letter-spacing: .08em; }
 .app-live-tag.is-recording { background: var(--color-primary); color: var(--color-on-primary); }
 .app-tech-label { color: var(--color-ink-3); font: 500 var(--text-xs)/1.4 var(--font-mono); white-space: nowrap; }
-.app-stage { position: relative; isolation: isolate; overflow: hidden; aspect-ratio: auto; height: 822px; background: var(--color-preview); }
+.app-stage { position: relative; isolation: isolate; overflow: hidden; aspect-ratio: auto; height: 686px; background: var(--color-preview); }
 /* 预览保留原始彩色画面，不再置灰。 */
 .app-video { width: 100%; height: 100%; object-fit: contain; }
 /* 渐变遮罩降低透明度，保证条码区域亮度足够识别。 */

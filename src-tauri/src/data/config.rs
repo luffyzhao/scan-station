@@ -1,5 +1,5 @@
 //! 用户配置：持久化到 app config 目录下的 config.json。
-//! 监听参数（modelPath/confidence/iou）只在这里编辑，前端不展示、不传参；
+//! 监听参数（modelPath/confidence/iou）与 previewWidth 只在这里编辑，前端不展示、不传参；
 //! 前端唯一回写的字段是 rtspUrl。
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,14 @@ pub struct AppConfig {
     pub iou: f32,
     #[serde(default)]
     pub rtsp_url: String,
+    /// MJPEG 预览的目标宽度：0 表示不缩放（原图直出），否则等比缩到该宽度。
+    #[serde(default = "default_preview_width")]
+    pub preview_width: u32,
+}
+
+/// 预览默认宽度：1280 是清晰度与编码开销的折中，大屏用户可置 0 走原图直出。
+pub const fn default_preview_width() -> u32 {
+    1280
 }
 
 impl Default for AppConfig {
@@ -30,6 +38,7 @@ impl Default for AppConfig {
             confidence: default_confidence(),
             iou: default_iou(),
             rtsp_url: String::new(),
+            preview_width: default_preview_width(),
         }
     }
 }

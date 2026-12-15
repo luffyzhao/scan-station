@@ -5,6 +5,7 @@ mod services;
 #[cfg(test)]
 mod test_util;
 
+use data::config::AppConfig;
 use data::model_pool::ManagedModelPool;
 use data::state::ManagedInit;
 use services::camera_manager::CameraManager;
@@ -22,7 +23,9 @@ pub fn run() {
                 .video_dir()
                 .or_else(|_| std::env::current_dir())?;
             let output_dir = video_dir.join("LuffyWorkstation").join("recordings");
-            let preview_hub = PreviewHub::start()
+            // 预览宽度在 config.json 里编辑（0 = 原图直出），启动时读一次，改后重启生效。
+            let preview_width = AppConfig::load(&app.handle()).preview_width;
+            let preview_hub = PreviewHub::start(preview_width)
                 .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
             app.manage(preview_hub.clone());
             app.manage(ManagedCamera::new(CameraManager::new(output_dir, preview_hub)));

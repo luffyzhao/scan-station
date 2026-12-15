@@ -38,12 +38,24 @@ pub struct RoiDecoder {
     /// 逐 Track 的多帧平均状态：条码静止（ROI 逐帧不变）时累积灰度，
     /// 压掉热敏打印抖动与读出噪声；解码成功即清除。
     avg_states: HashMap<u64, AvgState>,
+    /// 逐 Track 的静态解码缓存：ROI 像素哈希不变时直接复用上次结果，
+    /// 静态条码不再每帧重跑 zedbar/放大/旋正。
+    stable: HashMap<u64, StableDecode>,
 }
 
 /// 多帧平均累积窗口：集满 AVG_FRAMES 帧后产出一张平均图并重开窗口。
 const AVG_FRAMES: u32 = 6;
 /// 平均状态表上限：Track 频繁重建时防止无限增长（超出直接清空重建）。
 const AVG_STATE_CAP: usize = 32;
+/// 静态解码缓存上限：与平均状态表同量级，避免长期运行内存增长。
+const STABLE_CACHE_CAP: usize = 32;
+
+#[derive(Clone)]
+struct StableDecode {
+    roi: (u32, u32, u32, u32),
+    hash: u64,
+    decoded: DecodedBarcode,
+}
 
 struct AvgState {
     /// 累积所依据的 ROI（像素坐标）；变了说明码在动或 ROI 在收紧，重开窗口。
@@ -119,6 +131,7 @@ impl RoiDecoder {
             debug_dir: debug_dir_from_env(),
             debug_seq: 0,
             avg_states: HashMap::new(),
+            stable: HashMap::new(),
         }
     }
 
@@ -130,6 +143,7 @@ impl RoiDecoder {
             debug_dir: None,
             debug_seq: 0,
             avg_states: HashMap::new(),
+            stable: HashMap::new(),
         }
     }
 
@@ -189,6 +203,45 @@ impl RoiDecoder {
                     self.save_debug_failure(frame, roi, track_id, failure.tag, debug_corners);
                 }
                 Err(failure.message)
+            }
+        }
+    }
+
+    /// ROI 像素完全未变时复用上次解码结果。静态条码不再每帧重跑
+    /// zedbar 扫描、横向放大与旋正；画面一变立刻失效。
+    /// 返回（解码结果，是否命中缓存）。
+    pub(crate) fn decode_roi_cached(
+        &mut self,
+        frame: &RgbFrame,
+        roi: (u32, u32, u32, u32),
+        track_id: u64,
+        debug_corners: Option<[[f32; 2]; 4]>,
+    ) -> Result<(DecodedBarcode, bool), String> {
+        let hash = roi_hash(frame, roi);
+        if let Some(cache) = self.stable.get(&track_id)
+            && cache.roi == roi
+            && cache.hash == hash
+        {
+            return Ok((cache.decoded.clone(), true));
+        }
+        match self.decode_roi_with_debug_corners(frame, roi, track_id, debug_corners) {
+            Ok(decoded) => {
+                if self.stable.len() > STABLE_CACHE_CAP {
+                    self.stable.clear();
+                }
+                self.stable.insert(
+                    track_id,
+                    StableDecode {
+                        roi,
+                        hash,
+                        decoded: decoded.clone(),
+                    },
+                );
+                Ok((decoded, false))
+            }
+            Err(error) => {
+                self.stable.remove(&track_id);
+                Err(error)
             }
         }
     }
@@ -408,6 +461,27 @@ fn symbologies_for_class(name: &str) -> Vec<SymbolType> {
     Vec::new()
 }
 
+/// ROI 像素的 FNV-1a 哈希：只做一次线性扫描，比解码/放大/旋正便宜得多。
+/// 用于判断静态条码的 ROI 是否逐像素未变。
+fn roi_hash(frame: &RgbFrame, roi: (u32, u32, u32, u32)) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0001_0000_01b3;
+    let (x, y, width, height) = roi;
+    let stride = frame.width as usize * 3;
+    let mut hash = FNV_OFFSET;
+    for row in y..y + height {
+        let base = row as usize * stride + x as usize * 3;
+        for column in 0..width as usize {
+            let index = base + column * 3;
+            for &byte in &frame.data[index..index + 3] {
+                hash ^= byte as u64;
+                hash = hash.wrapping_mul(FNV_PRIME);
+            }
+        }
+    }
+    hash
+}
+
 /// 从带 stride 的 RGB 帧中直接提取 ROI 灰度图（BT.601），只分配 ROI 大小。
 fn gray_roi(frame: &RgbFrame, x: u32, y: u32, width: u32, height: u32) -> Vec<u8> {
     let stride = frame.width as usize * 3;
@@ -490,8 +564,8 @@ pub fn track_decode(
     track.age = track.age.saturating_add(1);
     let roi = track_roi(track, frame.width, frame.height);
     let decode_started = Instant::now();
-    match decoder.decode_roi_with_debug_corners(frame, roi, track.id, track.detection.corners) {
-        Ok(decoded) => {
+    match decoder.decode_roi_cached(frame, roi, track.id, track.detection.corners) {
+        Ok((decoded, reused)) => {
             track.fail_streak = 0;
             track.roi_level = 0;
             // 一维码信任 zedbar bounds：直接收紧 ROI，不做二维码残留的
@@ -502,8 +576,8 @@ pub fn track_decode(
             }
             let duplicate = deduplicator.is_duplicate(track.id, &decoded, now);
             // 开发调试：每次新识别保存一张 YOLO 框处的原帧彩色截图；
-            // 1 秒去重窗口内的重复识别不重复落盘。
-            if !duplicate {
+            // 静态缓存命中不是新识别，不重复落盘。
+            if !duplicate && !reused {
                 decoder.save_debug_roi(frame, roi, track.id, &decoded, track.detection.corners);
             }
             track.detection.duplicate = duplicate;
@@ -521,7 +595,8 @@ pub fn track_decode(
             track.detection.decode_error = Some(error);
         }
     }
-    track.detection.decode_latency_ms = Some(decode_started.elapsed().as_millis() as u64);
+    let latency = decode_started.elapsed().as_millis() as u64;
+    track.detection.decode_latency_ms = Some(latency);
 }
 
 #[cfg(test)]
@@ -687,6 +762,32 @@ mod tests {
         assert_eq!(decoded.text, "12345670");
         assert_eq!(decoded.format, "I25");
         assert!(decoded.bounds.is_some());
+    }
+
+    #[test]
+    fn static_roi_reuses_decode_and_invalidates_on_pixel_change() {
+        let frame = i25_frame("12345670", 2, 64);
+        let roi = (0, 0, frame.width, frame.height);
+        let mut decoder = RoiDecoder::for_test();
+
+        let (first, reused) = decoder.decode_roi_cached(&frame, roi, 1, None).unwrap();
+        assert!(!reused, "首次必须真解码");
+        let (second, reused) = decoder.decode_roi_cached(&frame, roi, 1, None).unwrap();
+        assert!(reused, "同一 ROI 未变应命中缓存");
+        assert_eq!(second.text, first.text);
+        assert_eq!(second.bounds, first.bounds);
+
+        // 静区一个像素变化也要让缓存失效（重新解码仍应成功）。
+        let mut data = frame.data.to_vec();
+        data[0] = data[0].wrapping_add(1);
+        let changed = RgbFrame {
+            width: frame.width,
+            height: frame.height,
+            data: data.into(),
+        };
+        let (third, reused) = decoder.decode_roi_cached(&changed, roi, 1, None).unwrap();
+        assert!(!reused, "像素变化后必须重新解码");
+        assert_eq!(third.text, "12345670");
     }
 
     #[test]

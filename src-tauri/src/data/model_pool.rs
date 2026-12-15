@@ -1,5 +1,5 @@
 use super::inference_device::{self, InferenceDevice};
-use super::types::{MonitorRequest, resolve_model_path};
+use super::monitor_types::{MonitorRequest, resolve_model_path};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -86,16 +86,16 @@ impl ManagedModelPool {
             Ok(model) => (model, preferred),
             Err(gpu_error) if preferred == InferenceDevice::Cuda(0) => {
                 eprintln!("CUDA 推理加载失败，回退 CPU 推理：{gpu_error}");
-                (load(&path, request, InferenceDevice::Cpu)?, InferenceDevice::Cpu)
+                (
+                    load(&path, request, InferenceDevice::Cpu)?,
+                    InferenceDevice::Cpu,
+                )
             }
             Err(error) => return Err(error),
         };
         let shared: SharedYoloModel = Arc::new(Mutex::new(model));
 
-        let mut state = self
-            .0
-            .lock()
-            .map_err(|_| "模型池锁已损坏".to_string())?;
+        let mut state = self.0.lock().map_err(|_| "模型池锁已损坏".to_string())?;
         state.active_device = Some(active);
         Ok(state.models.entry(key).or_insert(shared).clone())
     }

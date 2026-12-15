@@ -1,9 +1,7 @@
-use super::decoder::{
-    COLD_PADDING_RATIO, QUIET_ZONE_RATIO, RETRY_PADDING_RATIO, RoiDecoder, TIGHT_MARGIN_RATIO,
-    TextDeduplicator,
-};
-use super::types::{BarcodeDetection, RgbFrame};
-use std::time::Instant;
+//! 逐 Track 状态机：位置与存亡由 YOLO 关联决定，解码只更新内容字段。
+//! 纯数据与判定逻辑，不依赖解码器；解码编排见 services 层。
+
+use crate::data::monitor_types::BarcodeDetection;
 
 /// YOLO 轮连续未命中达到该次数，判定目标已消失（删除 Track 只看 YOLO 关联）。
 pub const DROP_MISS_STREAK: u32 = 3;
@@ -12,6 +10,15 @@ pub const DROP_WINDOW_STREAK: u32 = 3;
 /// 连续解码失败达到该次数，置"需要 YOLO 重定位"请求（不删 Track：
 /// 画面糊、静区不够、角度斜都是解码问题，不代表条码消失）。
 pub const RELOCATE_FAIL_STREAK: u32 = 2;
+
+/// 冷启动 ROI 外扩比例。
+pub const COLD_PADDING_RATIO: f32 = 0.15;
+/// 解码失败后重试的 ROI 外扩比例。
+pub const RETRY_PADDING_RATIO: f32 = 0.30;
+/// 解码成功收紧后的边距比例。
+pub const TIGHT_MARGIN_RATIO: f32 = 0.04;
+/// 一维码静区比例：横向 padding 的下限。
+pub const QUIET_ZONE_RATIO: f32 = 0.10;
 
 /// 单个条码目标的独立跟踪状态：位置和存在性由 YOLO 关联决定（建/删 Track），
 /// ROI 解码只更新内容字段（text/format/stale/decode_error）与 ROI 收紧。
@@ -135,53 +142,6 @@ pub fn track_roi(track: &Track, frame_width: u32, frame_height: u32) -> (u32, u3
     )
 }
 
-/// 对单个 Track 做 ROI 解码并原地更新内容字段；与其它 Track 完全独立。
-/// 解码只负责"读出内容"，永远不影响 Track 存亡：成功写 text/format 并按
-/// bounds 收紧 ROI；失败保留 bbox 与旧文本、标记 stale，并逐级放大 ROI。
-pub fn track_decode(
-    decoder: &mut RoiDecoder,
-    frame: &RgbFrame,
-    track: &mut Track,
-    deduplicator: &mut TextDeduplicator,
-    now: Instant,
-) {
-    track.age = track.age.saturating_add(1);
-    let roi = track_roi(track, frame.width, frame.height);
-    let decode_started = Instant::now();
-    match decoder.decode_roi_with_debug_corners(frame, roi, track.id, track.detection.corners) {
-        Ok(decoded) => {
-            track.fail_streak = 0;
-            track.roi_level = 0;
-            // 一维码信任 zedbar bounds：直接收紧 ROI，不做二维码残留的
-            // 面积突变/2D IoU 审核（扁长码与 YOLO 框形状差异大，必被误杀）。
-            // bounds 只进 tight_bounds 驱动 ROI，不回写对外 bbox（位置归 YOLO 管）。
-            if decoded.bounds.is_some() {
-                track.tight_bounds = decoded.bounds;
-            }
-            let duplicate = deduplicator.is_duplicate(track.id, &decoded, now);
-            // 开发调试：每次新识别保存一张 YOLO 框处的原帧彩色截图；
-            // 1 秒去重窗口内的重复识别不重复落盘。
-            if !duplicate {
-                decoder.save_debug_roi(frame, roi, track.id, &decoded, track.detection.corners);
-            }
-            track.detection.duplicate = duplicate;
-            track.detection.text = Some(decoded.text);
-            track.detection.format = Some(decoded.format);
-            track.detection.stale = false;
-            track.detection.decode_error = None;
-        }
-        Err(error) => {
-            track.fail_streak += 1;
-            // 失败逐级放大 ROI：30% → 回原 bbox 冷启动；Track 本身不删。
-            track.roi_level = track.fail_streak.min(2) as u8;
-            // 保留上一帧成功文本并标记 stale，不直接清空。
-            track.detection.stale = track.detection.text.is_some();
-            track.detection.decode_error = Some(error);
-        }
-    }
-    track.detection.decode_latency_ms = Some(decode_started.elapsed().as_millis() as u64);
-}
-
 /// 越窗计数：中心点在识别区（帧像素坐标 (x, y, width, height)）外才累计，回到窗内清零。
 pub fn update_window_streak(track: &mut Track, window: Option<(u32, u32, u32, u32)>) {
     let Some((x, y, width, height)) = window else {
@@ -216,19 +176,10 @@ pub fn lost_reason(track: &Track) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::decoder::test_util::{frame_from_rgb, i25_image};
     use super::*;
-    use image::RgbImage;
 
     fn detection(xyxy: [f32; 4], width: u32, height: u32) -> BarcodeDetection {
         BarcodeDetection::from_xyxy(xyxy, 0.8, 7, "i25".into(), width, height)
-    }
-
-    /// 256x128 帧：左半放 I25 条码（16,16 起，约 185x80），右半留白。
-    fn i25_left_blank_right_frame() -> RgbFrame {
-        let mut rgb = RgbImage::from_pixel(256, 128, image::Rgb([255, 255, 255]));
-        image::imageops::overlay(&mut rgb, &i25_image("12345670", 2, 64), 16, 16);
-        frame_from_rgb(rgb)
     }
 
     #[test]
@@ -250,107 +201,6 @@ mod tests {
         let left = detection([0.0, 0.0, 10.0, 10.0], 100, 100);
         let right = detection([20.0, 20.0, 30.0, 30.0], 100, 100);
         assert_eq!(intersection_over_union(&left, &right), 0.0);
-    }
-
-    #[test]
-    fn single_track_failure_does_not_affect_others() {
-        let frame = i25_left_blank_right_frame();
-        let mut decoder = RoiDecoder::for_test();
-        let mut deduplicator = TextDeduplicator::default();
-        let mut good = Track::new(1, detection([8.0, 8.0, 208.0, 104.0], 256, 128));
-        let mut bad = Track::new(2, detection([216.0, 32.0, 248.0, 96.0], 256, 128));
-
-        track_decode(
-            &mut decoder,
-            &frame,
-            &mut good,
-            &mut deduplicator,
-            Instant::now(),
-        );
-        track_decode(
-            &mut decoder,
-            &frame,
-            &mut bad,
-            &mut deduplicator,
-            Instant::now(),
-        );
-
-        // 好的 Track 正常解码，坏的 Track 失败但互不影响。
-        assert_eq!(good.detection.text.as_deref(), Some("12345670"));
-        assert!(!good.detection.stale);
-        assert_eq!(good.fail_streak, 0);
-        assert!(lost_reason(&good).is_none());
-
-        assert_eq!(bad.fail_streak, 1);
-        assert_eq!(bad.roi_level, 1);
-        assert!(bad.detection.decode_error.is_some());
-        // 解码失败永远不会成为删除条件。
-        assert!(lost_reason(&bad).is_none());
-    }
-
-    #[test]
-    fn consecutive_failures_request_relocation_without_dropping() {
-        let frame = frame_from_rgb(RgbImage::from_pixel(128, 128, image::Rgb([255, 255, 255])));
-        let mut decoder = RoiDecoder::for_test();
-        let mut deduplicator = TextDeduplicator::default();
-        let mut track = Track::new(1, detection([16.0, 16.0, 112.0, 112.0], 128, 128));
-        track.detection.text = Some("OLD-TEXT".into());
-
-        track_decode(
-            &mut decoder,
-            &frame,
-            &mut track,
-            &mut deduplicator,
-            Instant::now(),
-        );
-        assert!(!track.wants_relocate());
-        assert!(lost_reason(&track).is_none());
-        track_decode(
-            &mut decoder,
-            &frame,
-            &mut track,
-            &mut deduplicator,
-            Instant::now(),
-        );
-        // 连续 2 次失败：只请求 YOLO 重定位，不删 Track；保留旧文本并标记 stale。
-        assert!(track.wants_relocate());
-        assert!(lost_reason(&track).is_none());
-        assert_eq!(track.detection.text.as_deref(), Some("OLD-TEXT"));
-        assert!(track.detection.stale);
-    }
-
-    #[test]
-    fn roi_tightens_after_successful_decode() {
-        let frame = i25_left_blank_right_frame();
-        let mut decoder = RoiDecoder::for_test();
-        let mut deduplicator = TextDeduplicator::default();
-        let mut track = Track::new(1, detection([8.0, 8.0, 208.0, 104.0], 256, 128));
-
-        let cold_roi = track_roi(&track, frame.width, frame.height);
-        track_decode(
-            &mut decoder,
-            &frame,
-            &mut track,
-            &mut deduplicator,
-            Instant::now(),
-        );
-        assert!(track.tight_bounds.is_some());
-        let tight_roi = track_roi(&track, frame.width, frame.height);
-        // 成功收紧：横向 10% 静区 + 纵向 4% 仍小于冷启动 15% 外扩的 ROI。
-        assert!(tight_roi.2 < cold_roi.2);
-        assert!(tight_roi.3 < cold_roi.3);
-
-        // 失败一次后 ROI 放大到 30%。
-        let blank = frame_from_rgb(RgbImage::from_pixel(256, 128, image::Rgb([255, 255, 255])));
-        track_decode(
-            &mut decoder,
-            &blank,
-            &mut track,
-            &mut deduplicator,
-            Instant::now(),
-        );
-        let retry_roi = track_roi(&track, blank.width, blank.height);
-        assert!(retry_roi.2 >= tight_roi.2);
     }
 
     #[test]
@@ -383,28 +233,5 @@ mod tests {
         assert!(lost_reason(&track).is_none());
         track.miss_streak = DROP_MISS_STREAK;
         assert_eq!(lost_reason(&track), Some("yolo_miss"));
-    }
-
-    /// 回归：条码不动、YOLO 框比码体松得多时，外框不应消失。
-    /// 解码问题（bounds 与 YOLO 框尺度差异）不影响 Track 存亡。
-    #[test]
-    fn loose_yolo_box_first_decode_is_accepted() {
-        let frame = i25_left_blank_right_frame();
-        let mut decoder = RoiDecoder::for_test();
-        let mut deduplicator = TextDeduplicator::default();
-        // 松垮的 YOLO 框：256x128 全幅，码体 bounds 面积不到它的 30%。
-        let mut track = Track::new(1, detection([0.0, 0.0, 256.0, 128.0], 256, 128));
-
-        let start = Instant::now();
-        for i in 0..10u64 {
-            let now = start + std::time::Duration::from_millis(i * 33);
-            track_decode(&mut decoder, &frame, &mut track, &mut deduplicator, now);
-            assert!(
-                lost_reason(&track).is_none(),
-                "iter {i}: Track 被误杀，detection={:?}",
-                track.detection
-            );
-        }
-        assert!(track.tight_bounds.is_some());
     }
 }

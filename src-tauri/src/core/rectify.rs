@@ -3,10 +3,7 @@
 //! 输入 RGBA 条状截图，输出回正并裁剪后的图。估值搜索 ±max_angle_deg，
 //! 先粗后细，分块取中位数以增强对局部噪声的鲁棒性。
 
-use image::{
-    GrayImage, ImageBuffer, Luma, Rgba, RgbaImage,
-    imageops,
-};
+use image::{GrayImage, Luma, Rgba, RgbaImage, imageops};
 
 #[derive(Debug, Clone)]
 pub struct RectifyOptions {
@@ -70,7 +67,11 @@ pub struct RectifyInfo {
 impl RectifyInfo {
     /// 输出图像素坐标 → 原输入图像素坐标。
     pub fn map_back(&self, x: f32, y: f32) -> (f32, f32) {
-        let (rx, ry) = apply(&self.inv_rot, x + self.crop_x as f32, y + self.crop_y as f32);
+        let (rx, ry) = apply(
+            &self.inv_rot,
+            x + self.crop_x as f32,
+            y + self.crop_y as f32,
+        );
         (rx + self.strip_left as f32, ry + self.strip_top as f32)
     }
 
@@ -229,8 +230,8 @@ fn to_gray(img: &RgbaImage) -> GrayImage {
     let (w, h) = img.dimensions();
     GrayImage::from_fn(w, h, |x, y| {
         let p = img.get_pixel(x, y);
-        let g = (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32)
-            .clamp(0.0, 255.0) as u8;
+        let g = (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32).clamp(0.0, 255.0)
+            as u8;
         Luma([g])
     })
 }
@@ -421,7 +422,12 @@ fn rotate_and_crop_detailed(
         _ => (rot, 0, 0),
     };
 
-    (flatten_onto(&cropped, Rgba([bg[0], bg[1], bg[2], 255])), inv, crop_x, crop_y)
+    (
+        flatten_onto(&cropped, Rgba([bg[0], bg[1], bg[2], 255])),
+        inv,
+        crop_x,
+        crop_y,
+    )
 }
 
 fn rotated_size(w: u32, h: u32, angle_deg: f32) -> (u32, u32) {
@@ -516,8 +522,14 @@ fn flatten_onto(img: &RgbaImage, bg: Rgba<u8>) -> RgbaImage {
     RgbaImage::from_fn(img.width(), img.height(), |x, y| {
         let p = img.get_pixel(x, y);
         let a = p[3] as f32 / 255.0;
-        let blend = |c: u8, b: u8| ((c as f32) * a + (b as f32) * (1.0 - a)).clamp(0.0, 255.0) as u8;
-        Rgba([blend(p[0], bg[0]), blend(p[1], bg[1]), blend(p[2], bg[2]), 255])
+        let blend =
+            |c: u8, b: u8| ((c as f32) * a + (b as f32) * (1.0 - a)).clamp(0.0, 255.0) as u8;
+        Rgba([
+            blend(p[0], bg[0]),
+            blend(p[1], bg[1]),
+            blend(p[2], bg[2]),
+            255,
+        ])
     })
 }
 
@@ -626,9 +638,6 @@ fn median_f32(mut v: Vec<f32>) -> f32 {
     v[v.len() / 2]
 }
 
-#[allow(dead_code)]
-fn _unused(_: &ImageBuffer<Luma<u8>, Vec<u8>>) {}
-
 // ---------------------------------------------------------------------------
 // 7. 测试
 // ---------------------------------------------------------------------------
@@ -636,7 +645,7 @@ fn _unused(_: &ImageBuffer<Luma<u8>, Vec<u8>>) {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::monitor::decoder::test_util::i25_image;
+    use crate::test_util::i25_image;
     use imageproc::geometric_transformations::{Border, Interpolation, rotate_about_center};
 
     fn to_rgba(rgb: &image::RgbImage) -> RgbaImage {
@@ -654,7 +663,10 @@ mod tests {
         for y in 0..h {
             for x in 0..w {
                 let (sx, sy) = apply(&inv, x as f32, y as f32);
-                if sx >= 0.0 && sy >= 0.0 && sx < w as f32 && sy < h as f32
+                if sx >= 0.0
+                    && sy >= 0.0
+                    && sx < w as f32
+                    && sy < h as f32
                     && bin.get_pixel(sx as u32, sy as u32)[0] > 128
                 {
                     cols[x as usize] += 1.0;
@@ -693,7 +705,8 @@ mod tests {
     /// 决定性验证：倾斜条码经 rectify 回正后，zedbar 必须能读出原文。
     #[test]
     fn rectified_barcode_is_decodable() {
-        use crate::monitor::decoder::{RoiDecoder, test_util::frame_from_rgb};
+        use crate::services::roi_decoder::RoiDecoder;
+        use crate::test_util::frame_from_rgb;
 
         let base = i25_image("12345670", 3, 96);
         let rotated = rotate_about_center(
@@ -730,7 +743,11 @@ mod tests {
         let rgba = to_rgba(&rotated);
         let out = rectify(&rgba, &RectifyOptions::default());
         let (w, h) = out.dimensions();
-        eprintln!("rectified = {w}x{h} (input {}x{})", rotated.width(), rotated.height());
+        eprintln!(
+            "rectified = {w}x{h} (input {}x{})",
+            rotated.width(),
+            rotated.height()
+        );
         assert!(w > h, "回正后应仍是横向长条，实际 {w}x{h}");
     }
 

@@ -60,7 +60,10 @@ pub fn preferred() -> InferenceDevice {
 }
 
 /// 构造模型配置时调用：GPU 由驱动管理并行，不限制 intra threads；CPU 限制为一半逻辑线程。
-pub fn apply(config: ultralytics_inference::InferenceConfig, device: InferenceDevice) -> ultralytics_inference::InferenceConfig {
+pub fn apply(
+    config: ultralytics_inference::InferenceConfig,
+    device: InferenceDevice,
+) -> ultralytics_inference::InferenceConfig {
     let config = config.with_device(device.to_library_device());
     match device {
         InferenceDevice::Cuda(_) => config,

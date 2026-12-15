@@ -3,7 +3,8 @@
 //! 与本机设备源的区别：解码发生在读取线程里，worker 拿到的是已经就绪的 RGB24，
 //! 因此 `run_worker` 的预览、监听、录制三条下游路径不需要区分信号源。
 
-use super::types::{RgbFrame, SourceFrame, mask_credentials};
+use super::camera_types::mask_credentials;
+use super::frame::{RgbFrame, SourceFrame};
 use crossbeam_channel::{Sender, bounded};
 use ffmpeg::software::scaling::{context::Context as ScalingContext, flag::Flags as ScalingFlags};
 use ffmpeg::{Dictionary, codec, format, frame, media};
@@ -175,9 +176,12 @@ fn run_stream(
     options.set("buffer_size", BUFFER_SIZE);
     options.set("reorder_queue_size", "0");
 
-    let mut input =
-        format::input_with_interrupt_and_dictionary(url, move || interrupt.load(Ordering::Relaxed), options)
-            .map_err(|error| format!("连接 {url} 失败：{error}"))?;
+    let mut input = format::input_with_interrupt_and_dictionary(
+        url,
+        move || interrupt.load(Ordering::Relaxed),
+        options,
+    )
+    .map_err(|error| format!("连接 {url} 失败：{error}"))?;
 
     let stream = input
         .streams()
@@ -253,7 +257,8 @@ fn run_stream(
                 .try_send(SourceFrame::Network(RgbFrame {
                     width: size.0,
                     height: size.1,
-                    data,
+                    // Vec 零拷贝转为共享切片，与监听管线使用同一帧类型。
+                    data: data.into(),
                 }))
                 .is_err()
             {

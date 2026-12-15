@@ -442,7 +442,7 @@ mod tests {
     /// 已知 +12° 顺时针倾角的合成条码，回正后必须恢复可读。
     #[test]
     fn deskews_synthetic_barcode_and_recovers_text() {
-        use crate::monitor::decoder::test_util::i25_image;
+        use crate::test_util::i25_image;
         use imageproc::geometric_transformations::{Border, Interpolation, rotate_about_center};
 
         let base = i25_image("12345670", 3, 96);
@@ -471,7 +471,7 @@ mod tests {
 
     #[test]
     fn deskews_portrait_barcode_to_landscape_and_recovers_text() {
-        use crate::monitor::decoder::test_util::i25_image;
+        use crate::test_util::i25_image;
         use imageproc::geometric_transformations::{
             Border, Interpolation, rotate_about_center, rotate90,
         };

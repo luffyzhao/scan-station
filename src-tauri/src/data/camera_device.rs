@@ -1,4 +1,4 @@
-use super::types::{CameraDevice, CameraFormatDto, OpenCameraRequest};
+use super::camera_types::{CameraDevice, CameraFormatDto, OpenCameraRequest};
 use nokhwa::pixel_format::RgbFormat;
 use nokhwa::utils::{CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType};
 use nokhwa::{Camera, native_api_backend, query};
@@ -121,8 +121,8 @@ const fn frame_format_rank(format: FrameFormat) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::super::types::CameraSource;
     use super::*;
+    use crate::data::camera_types::CameraSource;
     use nokhwa::utils::Resolution;
 
     fn request() -> OpenCameraRequest {

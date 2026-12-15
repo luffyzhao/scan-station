@@ -1,0 +1,87 @@
+//! 用户配置：持久化到 app config 目录下的 config.json。
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+use tauri::{AppHandle, Manager};
+
+/// 用户配置，持久化到 app config 目录下的 config.json。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppConfig {
+    #[serde(default = "default_model_path")]
+    pub model_path: String,
+    #[serde(default = "default_confidence")]
+    pub confidence: f32,
+    #[serde(default = "default_iou")]
+    pub iou: f32,
+    #[serde(default)]
+    pub rtsp_url: String,
+}
+
+fn default_model_path() -> String {
+    "models/barcode-yolo.onnx".into()
+}
+fn default_confidence() -> f32 {
+    0.6
+}
+fn default_iou() -> f32 {
+    0.45
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            model_path: default_model_path(),
+            confidence: default_confidence(),
+            iou: default_iou(),
+            rtsp_url: String::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    /// 配置路径：优先系统应用配置目录，拿不到时回退到当前目录。
+    fn path(app: &AppHandle) -> PathBuf {
+        app.path()
+            .app_config_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join("config.json")
+    }
+
+    pub fn load(app: &AppHandle) -> Self {
+        let path = Self::path(app);
+        let Ok(text) = fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&text).unwrap_or_default()
+    }
+
+    pub fn save(&self, app: &AppHandle) -> Result<(), String> {
+        let path = Self::path(app);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| format!("创建配置目录失败：{error}"))?;
+        }
+        let text = serde_json::to_string_pretty(self)
+            .map_err(|error| format!("序列化配置失败：{error}"))?;
+        fs::write(&path, text).map_err(|error| format!("写入配置失败：{error}"))
+    }
+
+    /// 把越界的数值字段收敛回默认值，返回是否发生过修正。
+    pub fn normalize(&mut self) -> bool {
+        let mut changed = false;
+        if self.model_path.trim().is_empty() {
+            self.model_path = default_model_path();
+            changed = true;
+        }
+        if !self.confidence.is_finite() || !(0.0..=1.0).contains(&self.confidence) {
+            self.confidence = default_confidence();
+            changed = true;
+        }
+        if !self.iou.is_finite() || !(0.0..=1.0).contains(&self.iou) {
+            self.iou = default_iou();
+            changed = true;
+        }
+        changed
+    }
+}

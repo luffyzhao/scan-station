@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -198,14 +197,6 @@ pub struct ImageScanResult {
     /// 单次 YOLO 全图推理耗时。
     pub inference_ms: u64,
     pub detections: Vec<BarcodeDetection>,
-}
-
-#[derive(Debug, Clone)]
-pub struct RgbFrame {
-    pub width: u32,
-    pub height: u32,
-    /// 帧像素共享所有权，避免在解码/推理路径上整帧拷贝。
-    pub data: Arc<[u8]>,
 }
 
 pub fn resolve_model_path(value: &str) -> PathBuf {

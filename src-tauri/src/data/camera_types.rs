@@ -1,5 +1,4 @@
-use crate::monitor::MonitorStatus;
-use nokhwa::Buffer;
+use super::monitor_types::MonitorStatus;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -90,20 +89,6 @@ pub struct OpenCameraRequest {
     /// RTSP 下作为录制时间戳基准帧率。
     #[serde(default = "default_fps")]
     pub fps: u32,
-}
-
-/// 采集管线内的帧。本机设备保留原始 Buffer 交给 worker 解码；
-/// RTSP 源已在读取线程完成解码与 RGB24 转换，避免重复解码。
-pub enum SourceFrame {
-    Native(Buffer),
-    Network(RgbFrame),
-}
-
-/// RTSP 解码后的紧凑 RGB24 帧。
-pub struct RgbFrame {
-    pub width: u32,
-    pub height: u32,
-    pub data: Vec<u8>,
 }
 
 const fn default_width() -> u32 {
@@ -258,7 +243,11 @@ mod tests {
     #[test]
     fn validates_rtsp_url_without_touching_dimensions() {
         // RTSP 的尺寸来自码流，请求里的宽高不参与校验。
-        assert!(rtsp_request("rtsp://192.168.1.10:8554/live").validate().is_ok());
+        assert!(
+            rtsp_request("rtsp://192.168.1.10:8554/live")
+                .validate()
+                .is_ok()
+        );
         assert!(rtsp_request("rtsps://host/live").validate().is_ok());
         assert!(rtsp_request("http://host/live").validate().is_err());
         assert!(rtsp_request("rtsp://host/li ve").validate().is_err());

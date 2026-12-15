@@ -1,13 +1,14 @@
-mod camera;
 mod commands;
-mod init;
-mod monitor;
-mod video;
+mod core;
+mod data;
+mod services;
+#[cfg(test)]
+mod test_util;
 
-use camera::CameraManager;
-use commands::ManagedCamera;
-use init::ManagedInit;
-use monitor::ManagedModelPool;
+use data::model_pool::ManagedModelPool;
+use data::state::ManagedInit;
+use services::camera_manager::CameraManager;
+use services::camera_manager::ManagedCamera;
 use tauri::{Manager, WindowEvent};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -36,21 +37,21 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            commands::initialize,
-            commands::is_initialized,
-            commands::get_initial_snapshot,
-            commands::save_config,
-            commands::finish_initialization,
-            commands::restart_app,
-            commands::list_cameras,
-            commands::open_camera,
-            commands::close_camera,
-            commands::start_recording,
-            commands::stop_recording,
-            commands::start_monitoring,
-            commands::stop_monitoring,
-            commands::scan_image,
-            commands::get_camera_status,
+            commands::init::initialize,
+            commands::init::is_initialized,
+            commands::init::get_initial_snapshot,
+            commands::init::save_config,
+            commands::init::finish_initialization,
+            commands::init::restart_app,
+            commands::camera::list_cameras,
+            commands::camera::open_camera,
+            commands::camera::close_camera,
+            commands::camera::start_recording,
+            commands::camera::stop_recording,
+            commands::camera::get_camera_status,
+            commands::monitor::start_monitoring,
+            commands::monitor::stop_monitoring,
+            commands::monitor::scan_image,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

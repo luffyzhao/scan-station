@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 
 const FRAME_QUEUE_SIZE: usize = 4;
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(200);
@@ -422,11 +422,15 @@ fn run_worker(
 
                 if last_preview.elapsed() >= PREVIEW_INTERVAL {
                     let preview_started = Instant::now();
+                    publish_preview(&preview_hub, &app, pixels, frame_width, frame_height);
+                    // 检测框走轻量 IPC 事件：数据小，200ms 一刷，前端 SVG 叠加层订阅。
                     let detections = monitor_status
                         .read()
                         .map(|current| current.detections.clone())
                         .unwrap_or_default();
-                    publish_preview(&preview_hub, &app, pixels, frame_width, frame_height, &detections);
+                    if let Err(error) = app.emit("camera-detections", detections) {
+                        eprintln!("发送检测框事件失败：{error}");
+                    }
                     diag_preview += preview_started.elapsed();
                     last_preview = Instant::now();
                 }

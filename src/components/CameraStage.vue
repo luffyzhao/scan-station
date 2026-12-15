@@ -1,13 +1,16 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import type { Operation } from "../types";
+import type { BarcodeDetection, Operation } from "../types";
 
-// 实时预览面板：预览图、HUD、CAM/REC/采集指标标签、空状态与高分辨率识别区 SVG 叠加。
+// 实时预览面板：MJPEG 预览图、HUD、CAM/REC/采集指标标签、空状态、
+// 高分辨率识别区与检测框两层 SVG 叠加（viewBox 均为原图像素坐标）。
 const props = defineProps<{
   previewUrl: string;
   /** 帧真实宽高，作为识别区 SVG 的 viewBox，保证与 object-fit: contain 的图像严格对齐。 */
   frameWidth: number;
   frameHeight: number;
+  /** 检测框（原图像素坐标），与 <img> 的 object-fit: contain 对齐叠加。 */
+  detections: BarcodeDetection[];
   deviceName: string;
   cameraOpen: boolean;
   canOpen: boolean;
@@ -47,6 +50,10 @@ const windowPx = computed(() => {
 const labelSize = computed(
   () => Math.max(props.frameWidth, props.frameHeight) * 0.024,
 );
+
+function polygonPoints(detection: BarcodeDetection): string {
+  return detection.corners?.map(([x, y]) => `${x},${y}`).join(" ") ?? "";
+}
 </script>
 
 <template>
@@ -72,6 +79,29 @@ const labelSize = computed(
           <span>已丢弃<b>{{ droppedFrames }}</b></span>
         </div>
         <div class="app-stage-meta"><span>RGB24 → H.264</span><span>{{ previewTimestamp }}</span></div>
+        <svg
+          v-if="detections.length && frameWidth > 0 && frameHeight > 0"
+          class="app-detection-overlay"
+          :viewBox="`0 0 ${frameWidth} ${frameHeight}`"
+          preserveAspectRatio="xMidYMid meet"
+          aria-hidden="true"
+        >
+          <g v-for="(detection, index) in detections" :key="index">
+            <polygon
+              v-if="detection.corners?.length === 4"
+              :class="detection.text ? 'app-detection-box' : 'app-detection-box is-failed'"
+              :points="polygonPoints(detection)"
+            />
+            <rect
+              v-else
+              :class="detection.text ? 'app-detection-box' : 'app-detection-box is-failed'"
+              :x="detection.x"
+              :y="detection.y"
+              :width="detection.width"
+              :height="detection.height"
+            />
+          </g>
+        </svg>
         <svg
           v-if="showScanWindow && frameWidth > 0 && frameHeight > 0"
           class="app-scan-window"
@@ -158,6 +188,10 @@ const labelSize = computed(
 .app-empty p { margin: var(--space-2) 0 var(--space-4); color: var(--color-video-muted); font-size: var(--text-sm); }
 /* 识别区叠加层：与预览图同坐标系（viewBox = 帧真实宽高），固定居中只读，不拦截指针事件。 */
 .app-scan-window { position: absolute; inset: 0; z-index: 5; width: 100%; height: 100%; pointer-events: none; }
+/* 检测框叠加层：与识别区同一套对齐方式（viewBox = 原图尺寸 + meet），样式沿用图片扫码面板。 */
+.app-detection-overlay { position: absolute; inset: 0; z-index: 6; width: 100%; height: 100%; pointer-events: none; }
+.app-detection-box { fill: hsl(2 88% 58% / 10%); stroke: var(--color-primary-bright); stroke-width: 2; vector-effect: non-scaling-stroke; }
+.app-detection-box.is-failed { fill: none; stroke: var(--color-video-muted); stroke-dasharray: 6 4; }
 .app-scan-fill { fill: hsl(2 88% 58% / 8%); stroke: var(--color-primary-bright); stroke-width: 2; stroke-dasharray: 10 6; vector-effect: non-scaling-stroke; }
 .app-scan-label { fill: var(--color-primary-bright); font-family: var(--font-mono); font-weight: 600; text-anchor: middle; }
 </style>

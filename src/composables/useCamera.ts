@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { openPath } from "@tauri-apps/plugin-opener";
 import type {
+  BarcodeDetection,
   CameraDevice,
   CameraPreview,
   InitialSnapshot,
@@ -48,6 +49,8 @@ export function useCamera(snapshot?: InitialSnapshot) {
   /** 预览图像是后端 MJPEG 流：<img> 直连该地址，不再走 IPC/base64。 */
   const previewStreamUrl = ref("");
   const previewUrl = ref("");
+  /** 检测框（原图像素坐标）：后端 200ms 一刷的 camera-detections 事件，前端 SVG 叠加。 */
+  const detections = ref<BarcodeDetection[]>([]);
   const previewCapturedAtMs = ref<number | null>(null);
   const recordingResult = ref<RecordingResult | null>(null);
   const recordingStartedAt = ref<number | null>(null);
@@ -62,6 +65,7 @@ export function useCamera(snapshot?: InitialSnapshot) {
   let statusTimer: number | undefined;
   let statusRequestInFlight = false;
   let previewUnlisten: UnlistenFn | null = null;
+  let detectionsUnlisten: UnlistenFn | null = null;
 
   const selectedDevice = computed(() =>
     devices.value.find((device) => device.index === selectedDeviceIndex.value),
@@ -243,6 +247,7 @@ export function useCamera(snapshot?: InitialSnapshot) {
     recordingStartedAt.value = null;
     previewUrl.value = "";
     previewCapturedAtMs.value = null;
+    detections.value = [];
     try {
       // 后端返回的是打开后的真实状态：RTSP 的分辨率来自码流，不能沿用表单值。
       const current = await invoke<CameraStatus>("open_camera", {
@@ -289,6 +294,7 @@ export function useCamera(snapshot?: InitialSnapshot) {
       cameraOpen.value = false;
       previewUrl.value = "";
       previewCapturedAtMs.value = null;
+      detections.value = [];
       recordingStartedAt.value = null;
       status.value = {
         state: "idle",
@@ -371,6 +377,13 @@ export function useCamera(snapshot?: InitialSnapshot) {
       });
       if (disposed.value) unlisten();
       else previewUnlisten = unlisten;
+
+      const unlistenDetections = await listen<BarcodeDetection[]>("camera-detections", (event) => {
+        if (disposed.value) return;
+        detections.value = event.payload;
+      });
+      if (disposed.value) unlistenDetections();
+      else detectionsUnlisten = unlistenDetections;
     } catch (error) {
       if (!disposed.value) errorMessage.value = `监听预览失败：${errorText(error)}`;
     }
@@ -397,6 +410,8 @@ export function useCamera(snapshot?: InitialSnapshot) {
     if (statusTimer !== undefined) window.clearInterval(statusTimer);
     previewUnlisten?.();
     previewUnlisten = null;
+    detectionsUnlisten?.();
+    detectionsUnlisten = null;
     void invoke("close_camera").catch(() => undefined);
   });
 
@@ -415,6 +430,7 @@ export function useCamera(snapshot?: InitialSnapshot) {
     cameraOpen,
     previewUrl,
     previewCapturedAtMs,
+    detections,
     recordingResult,
     errorMessage,
     operation,

@@ -1,19 +1,17 @@
-//! 预览帧管线：缩放 → 画检测框 → JPEG → MJPEG 流推送 + IPC 元数据事件。
+//! 预览帧管线：缩放 → JPEG → MJPEG 流推送 + IPC 元数据事件。
+//! 检测框不在这里画：MonitorWorker 已把结果写进 MonitorStatus.detections，
+//! 由 camera_session 经 `camera-detections` 事件发给前端 SVG 叠加层。
 
 use super::preview_stream::PreviewHub;
 use super::recorder::now_millis;
 use crate::data::camera_types::PreviewEvent;
-use crate::data::monitor_types::BarcodeDetection;
 use ffmpeg_next::format::Pixel;
 use ffmpeg_next::frame;
 use ffmpeg_next::software::scaling::{
     context::Context as ScalingContext, flag::Flags as ScalingFlags,
 };
 use image::codecs::jpeg::JpegEncoder;
-use image::{Rgb, RgbImage};
-use imageproc::drawing::{draw_hollow_polygon_mut, draw_hollow_rect_mut};
-use imageproc::point::Point;
-use imageproc::rect::Rect;
+use image::RgbImage;
 use tauri::{AppHandle, Emitter};
 
 // HUD 预览缩到 640 宽：像素量约为 1080p 的 1/9，JPEG 编码开销同比例下降。
@@ -26,7 +24,6 @@ pub(super) fn publish_preview(
     rgb: &[u8],
     width: u32,
     height: u32,
-    detections: &[BarcodeDetection],
 ) {
     let scale = if width > PREVIEW_MAX_WIDTH {
         PREVIEW_MAX_WIDTH as f32 / width as f32
@@ -37,7 +34,7 @@ pub(super) fn publish_preview(
     let preview_height = ((height as f32 * scale).round() as u32).max(1);
     // image::imageops::resize 的 Triangle 采样在 1080p→640x360 下约 78ms，
     // swscale 的 SIMD 路径约 1-2ms，周期性预览不应占满帧预算。
-    let mut preview = if scale < 1.0 {
+    let preview = if scale < 1.0 {
         match downscale_rgb24(rgb, width, height, preview_width, preview_height) {
             Ok(image) => image,
             Err(error) => {
@@ -48,9 +45,6 @@ pub(super) fn publish_preview(
     } else {
         RgbImage::from_raw(width, height, rgb.to_vec()).expect("RGB 预览缓冲区大小必须匹配分辨率")
     };
-    for detection in detections {
-        draw_detection_outline(&mut preview, detection, scale);
-    }
     let mut jpeg = Vec::with_capacity(preview_width as usize * preview_height as usize / 2);
     let mut encoder = JpegEncoder::new_with_quality(&mut jpeg, 72);
     if let Err(error) = encoder.encode(
@@ -70,32 +64,6 @@ pub(super) fn publish_preview(
     hub.publish(jpeg);
     if let Err(error) = app.emit("camera-preview", event) {
         eprintln!("发送预览元数据失败：{error}");
-    }
-}
-
-/// 实时预览是后端绘制的 JPEG：OBB 必须在这里按四角点画多边形，
-/// 普通 Detect/Pose 才回退为轴对齐矩形。
-fn draw_detection_outline(preview: &mut RgbImage, detection: &BarcodeDetection, scale: f32) {
-    if detection.width < 1.0 || detection.height < 1.0 {
-        return;
-    }
-    let color = Rgb([255, 59, 48]);
-    if let Some(corners) = detection.corners {
-        let points = corners.map(|point| Point::new(point[0] * scale, point[1] * scale));
-        draw_hollow_polygon_mut(preview, &points, color);
-    } else {
-        draw_hollow_rect_mut(
-            preview,
-            Rect::at(
-                (detection.x * scale).round() as i32,
-                (detection.y * scale).round() as i32,
-            )
-            .of_size(
-                ((detection.width * scale).round() as u32).max(1),
-                ((detection.height * scale).round() as u32).max(1),
-            ),
-            color,
-        );
     }
 }
 
@@ -164,24 +132,6 @@ fn copy_rows(
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
-
-    #[test]
-    fn preview_draws_obb_as_polygon() {
-        let detection = BarcodeDetection::from_corners(
-            [[50.0, 80.0], [80.0, 50.0], [50.0, 20.0], [20.0, 50.0]],
-            0.9,
-            0,
-            "barcode".into(),
-            100,
-            100,
-        );
-        let mut preview = RgbImage::from_pixel(50, 50, Rgb([255, 255, 255]));
-        draw_detection_outline(&mut preview, &detection, 0.5);
-
-        assert_eq!(preview.get_pixel(25, 10).0, [255, 59, 48]);
-        assert_eq!(preview.get_pixel(10, 10).0, [255, 255, 255]);
-        assert_eq!(preview.get_pixel(25, 25).0, [255, 255, 255]);
-    }
 
     #[test]
     fn bench_nv12_decode_and_preview_cost() {

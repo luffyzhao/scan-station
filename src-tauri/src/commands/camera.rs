@@ -4,11 +4,18 @@ use super::run_blocking;
 use crate::data::camera_device::list_cameras as enumerate_cameras;
 use crate::data::camera_types::{CameraDevice, CameraStatus, OpenCameraRequest, RecordingResult};
 use crate::services::camera_manager::ManagedCamera;
+use crate::services::preview_stream::PreviewHub;
 use tauri::{AppHandle, State};
 
 #[tauri::command]
 pub async fn list_cameras() -> Result<Vec<CameraDevice>, String> {
     run_blocking(enumerate_cameras).await
+}
+
+/// 预览图像的 MJPEG 流地址：前端 `<img>` 直连，元数据走 `camera-preview` 事件。
+#[tauri::command]
+pub fn get_preview_stream_url(hub: State<'_, PreviewHub>) -> String {
+    hub.url()
 }
 
 #[tauri::command]

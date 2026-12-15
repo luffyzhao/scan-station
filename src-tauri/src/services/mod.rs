@@ -9,6 +9,7 @@ pub mod image_scan;
 mod inference;
 pub mod monitor_worker;
 mod preview;
+pub mod preview_stream;
 mod recorder;
 pub mod roi_decoder;
 mod scene_monitor;

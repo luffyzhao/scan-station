@@ -45,6 +45,8 @@ export function useCamera(snapshot?: InitialSnapshot) {
   const rtspUrl = ref(snapshot?.config.rtspUrl || readStoredRtspUrl());
   const status = ref<CameraStatus | null>(null);
   const cameraOpen = ref(false);
+  /** 预览图像是后端 MJPEG 流：<img> 直连该地址，不再走 IPC/base64。 */
+  const previewStreamUrl = ref("");
   const previewUrl = ref("");
   const previewCapturedAtMs = ref<number | null>(null);
   const recordingResult = ref<RecordingResult | null>(null);
@@ -254,6 +256,10 @@ export function useCamera(snapshot?: InitialSnapshot) {
       if (disposed.value) return;
       cameraOpen.value = true;
       if (useRtsp) storeRtspUrl(url);
+      // 带时间戳参数强制 <img> 重新建立 MJPEG 连接（关闭再打开时旧连接可能还挂着）。
+      previewUrl.value = previewStreamUrl.value
+        ? `${previewStreamUrl.value}?t=${Date.now()}`
+        : "";
       status.value = {
         ...current,
         state: current.state === "idle" ? "capturing" : current.state,
@@ -357,10 +363,10 @@ export function useCamera(snapshot?: InitialSnapshot) {
   }
 
   async function setupPreviewListener() {
+    // 图像走 MJPEG 流，这里只收元数据事件刷新 HUD 时间戳。
     try {
       const unlisten = await listen<CameraPreview>("camera-preview", (event) => {
         if (disposed.value) return;
-        previewUrl.value = `data:image/jpeg;base64,${event.payload.jpegBase64}`;
         previewCapturedAtMs.value = event.payload.capturedAtMs;
       });
       if (disposed.value) unlisten();
@@ -372,6 +378,13 @@ export function useCamera(snapshot?: InitialSnapshot) {
 
   onMounted(() => {
     void setupPreviewListener();
+    void invoke<string>("get_preview_stream_url")
+      .then((url) => {
+        if (!disposed.value) previewStreamUrl.value = url;
+      })
+      .catch((error) => {
+        if (!disposed.value) errorMessage.value = `获取预览流地址失败：${errorText(error)}`;
+      });
     // 自检阶段已枚举过设备，直接复用快照；无快照（浏览器预览）时才重新枚举。
     if (!snapshot) void refreshDevices();
     else if (snapshot.cameras.length === 0) void refreshDevices();

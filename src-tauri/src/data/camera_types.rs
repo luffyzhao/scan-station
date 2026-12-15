@@ -200,10 +200,10 @@ impl RecordingResult {
     }
 }
 
+/// 预览元数据事件：图像本体走 MJPEG 流，事件只带 HUD 需要的尺寸与时间戳。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewEvent {
-    pub jpeg_base64: String,
     pub width: u32,
     pub height: u32,
     pub captured_at_ms: u64,

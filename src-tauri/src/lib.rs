@@ -9,6 +9,7 @@ use data::model_pool::ManagedModelPool;
 use data::state::ManagedInit;
 use services::camera_manager::CameraManager;
 use services::camera_manager::ManagedCamera;
+use services::preview_stream::PreviewHub;
 use tauri::{Manager, WindowEvent};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -21,7 +22,10 @@ pub fn run() {
                 .video_dir()
                 .or_else(|_| std::env::current_dir())?;
             let output_dir = video_dir.join("LuffyWorkstation").join("recordings");
-            app.manage(ManagedCamera::new(CameraManager::new(output_dir)));
+            let preview_hub = PreviewHub::start()
+                .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+            app.manage(preview_hub.clone());
+            app.manage(ManagedCamera::new(CameraManager::new(output_dir, preview_hub)));
             app.manage(ManagedInit::default());
             app.manage(ManagedModelPool::default());
             Ok(())
@@ -44,6 +48,7 @@ pub fn run() {
             commands::init::finish_initialization,
             commands::init::restart_app,
             commands::camera::list_cameras,
+            commands::camera::get_preview_stream_url,
             commands::camera::open_camera,
             commands::camera::close_camera,
             commands::camera::start_recording,

@@ -160,8 +160,6 @@ onBeforeUnmount(() => {
         <button v-if="phase === 'error'" class="app-button app-button-ghost" :disabled="busy" @click="skip">跳过检查并进入</button>
         <span v-else class="splash-hint">请稍候，正在加载本地依赖…</span>
       </div>
-
-      <p class="splash-license">依赖许可：ultralytics-inference (AGPL-3.0) · FFmpeg / libx264 (GPL)。商业分发需评估相应许可义务。</p>
     </main>
   </div>
 </template>

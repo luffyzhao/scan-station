@@ -1,10 +1,9 @@
-//! 预览帧管线：缩放 → 画检测框 → JPEG → base64 事件推送。
+//! 预览帧管线：缩放 → 画检测框 → JPEG → MJPEG 流推送 + IPC 元数据事件。
 
+use super::preview_stream::PreviewHub;
 use super::recorder::now_millis;
 use crate::data::camera_types::PreviewEvent;
 use crate::data::monitor_types::BarcodeDetection;
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use ffmpeg_next::format::Pixel;
 use ffmpeg_next::frame;
 use ffmpeg_next::software::scaling::{
@@ -17,10 +16,12 @@ use imageproc::point::Point;
 use imageproc::rect::Rect;
 use tauri::{AppHandle, Emitter};
 
-// HUD 预览缩到 640 宽：像素量约为 1080p 的 1/9，JPEG + base64 的开销同比例下降。
+// HUD 预览缩到 640 宽：像素量约为 1080p 的 1/9，JPEG 编码开销同比例下降。
 const PREVIEW_MAX_WIDTH: u32 = 640;
 
-pub(super) fn emit_preview(
+/// 图像经 MJPEG 流直连前端 `<img>`，IPC 事件只带尺寸与时间戳供 HUD 展示。
+pub(super) fn publish_preview(
+    hub: &PreviewHub,
     app: &AppHandle,
     rgb: &[u8],
     width: u32,
@@ -62,13 +63,13 @@ pub(super) fn emit_preview(
         return;
     }
     let event = PreviewEvent {
-        jpeg_base64: BASE64.encode(jpeg),
         width: preview_width,
         height: preview_height,
         captured_at_ms: now_millis().unwrap_or_default(),
     };
+    hub.publish(jpeg);
     if let Err(error) = app.emit("camera-preview", event) {
-        eprintln!("发送摄像头预览失败：{error}");
+        eprintln!("发送预览元数据失败：{error}");
     }
 }
 

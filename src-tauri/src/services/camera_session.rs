@@ -1,7 +1,8 @@
 //! 摄像头会话：信号源打开 + 采集 worker 线程（解码/预览/送编码/送监听）。
 
 use super::monitor_worker::{MonitorWorker, SharedMonitorStatus};
-use super::preview::emit_preview;
+use super::preview::publish_preview;
+use super::preview_stream::PreviewHub;
 use super::recorder::{
     ENCODER_QUEUE_SIZE, EncoderCommand, RecordingShared, now_millis, recording_file_name,
     run_resident_encoder,
@@ -158,6 +159,7 @@ impl CameraSession {
         app: AppHandle,
         request: &OpenCameraRequest,
         status: SharedStatus,
+        preview_hub: PreviewHub,
     ) -> Result<Self, String> {
         request.validate()?;
 
@@ -226,6 +228,7 @@ impl CameraSession {
                     height,
                     encoder_frame_tx,
                     worker_shared,
+                    preview_hub,
                 );
             })
             .map_err(|error| format!("启动摄像头处理线程失败：{error}"))?;
@@ -357,6 +360,7 @@ fn run_worker(
     height: u32,
     encoder_frame_tx: Sender<Arc<[u8]>>,
     recording_shared: Arc<RecordingShared>,
+    preview_hub: PreviewHub,
 ) {
     let mut monitor: Option<MonitorWorker> = None;
     // nokhwa 的 NV12/YUYV 解码器检查 slice 长度，而不是 Vec 容量。
@@ -422,7 +426,7 @@ fn run_worker(
                         .read()
                         .map(|current| current.detections.clone())
                         .unwrap_or_default();
-                    emit_preview(&app, pixels, frame_width, frame_height, &detections);
+                    publish_preview(&preview_hub, &app, pixels, frame_width, frame_height, &detections);
                     diag_preview += preview_started.elapsed();
                     last_preview = Instant::now();
                 }

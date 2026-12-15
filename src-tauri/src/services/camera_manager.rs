@@ -1,6 +1,7 @@
 //! 摄像头生命周期门面：单会话管理，外加 Tauri 托管状态包装。
 
 use super::camera_session::{CameraSession, SharedStatus};
+use super::preview_stream::PreviewHub;
 use crate::data::camera_types::{CameraStatus, OpenCameraRequest, RecordingResult};
 use crate::data::model_pool::SharedYoloModel;
 use crate::data::monitor_types::{MonitorRequest, MonitorStatus};
@@ -12,14 +13,16 @@ pub struct CameraManager {
     session: Option<CameraSession>,
     status: SharedStatus,
     output_dir: PathBuf,
+    preview_hub: PreviewHub,
 }
 
 impl CameraManager {
-    pub fn new(output_dir: PathBuf) -> Self {
+    pub fn new(output_dir: PathBuf, preview_hub: PreviewHub) -> Self {
         Self {
             session: None,
             status: Arc::new(RwLock::new(CameraStatus::default())),
             output_dir,
+            preview_hub,
         }
     }
 
@@ -31,7 +34,7 @@ impl CameraManager {
         if self.session.is_some() {
             return Err("已有摄像头在运行，请先关闭".into());
         }
-        match CameraSession::open(app, &request, Arc::clone(&self.status)) {
+        match CameraSession::open(app, &request, Arc::clone(&self.status), self.preview_hub.clone()) {
             Ok(session) => {
                 let status = session.status();
                 self.session = Some(session);

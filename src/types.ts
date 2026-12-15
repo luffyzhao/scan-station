@@ -84,8 +84,8 @@ export interface ImageScanResult {
   detections: BarcodeDetection[];
 }
 
+/** 预览元数据事件：图像本体走 MJPEG 流，事件只带 HUD 需要的尺寸与时间戳。 */
 export interface CameraPreview {
-  jpegBase64: string;
   width: number;
   height: number;
   capturedAtMs: number;

@@ -67,7 +67,18 @@ powershell -ExecutionPolicy Bypass -File scripts/setup-ffmpeg.ps1
 
 Windows 构建脚本会把所需 FFmpeg DLL 复制到 target 目录，开发和测试无需修改全局 PATH。`src-tauri/Cargo.toml` 中的 build-override 优化用于避免 Windows bindgen 未优化构建脚本的栈溢出。
 
-## 启动
+## 启动与初始化窗口
+
+应用先显示无边框初始化窗口（`splash`），主窗口（`main`）保持隐藏。自检分四步并通过 `init-progress` 事件推送进度：
+
+1. 环境与依赖：创建并检查录像目录可写，检测 FFmpeg 运行库（缺失只告警，RTSP 预览仍可用）。
+2. 资源预热：探测本机可用的 H.264 编码器，按保存的置信度/IoU 加载一次 `barcode-yolo.onnx` 做可加载性校验后立即释放（模型不常驻，避免与监听线程争抢）。
+3. 配置恢复：读取应用配置目录下的 `config.json`，非法数值回退默认值后回写。
+4. 设备枚举：提前枚举本机摄像头并缓存，主窗口装载时直接复用，不再重复调用 `list_cameras`。
+
+自检失败会停在初始化窗口并显示错误，可重试或跳过检查进入主窗口；模型/设备缺失只告警，不阻塞启动。自检完成后关闭初始化窗口、显示并聚焦主窗口。初始化阶段还会展示 AGPL-3.0 / GPL 依赖许可提示。
+
+启动命令：
 
 ```powershell
 pnpm install
@@ -90,6 +101,12 @@ pnpm tauri dev
 
 | Command | 说明 |
 | --- | --- |
+| `initialize` | 执行四步启动自检，返回告警与缓存快照 |
+| `is_initialized` | 查询自检是否完成 |
+| `get_initial_snapshot` | 取回自检阶段缓存的配置与设备列表 |
+| `save_config(modelPath/confidence/iou/rtspUrl)` | 参数变更后回写配置 |
+| `finish_initialization` | 关闭初始化窗口、显示主窗口 |
+| `restart_app` | 重启应用 |
 | `list_cameras` | 枚举设备和支持的格式 |
 | `open_camera(request)` | 打开指定设备，参数为 `index/width/height/fps` |
 | `close_camera` | 停止必要录制并释放设备、线程和 FFmpeg 上下文 |
@@ -99,7 +116,7 @@ pnpm tauri dev
 | `stop_monitoring` | 停止监听并清空检测框 |
 | `get_camera_status` | 查询 `idle/capturing/recording/stopping/error` 状态及 `monitor` 检测快照 |
 
-预览事件为 `camera-preview`，载荷包含 `jpegBase64/width/height/capturedAtMs`。
+启动事件为 `init-progress`（`step/total/label/status/detail`，status 取 `running/done/warn/error`）和 `init-finished`；预览事件为 `camera-preview`，载荷包含 `jpegBase64/width/height/capturedAtMs`。
 
 ## 验证
 

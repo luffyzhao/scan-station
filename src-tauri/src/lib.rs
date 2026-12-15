@@ -1,11 +1,13 @@
 mod camera;
 mod commands;
+mod init;
 mod monitor;
 mod video;
 
 use camera::CameraManager;
 use commands::ManagedCamera;
-use std::fs;
+use init::ManagedInit;
+use monitor::ManagedModelPool;
 use tauri::{Manager, WindowEvent};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -18,12 +20,13 @@ pub fn run() {
                 .video_dir()
                 .or_else(|_| std::env::current_dir())?;
             let output_dir = video_dir.join("LuffyWorkstation").join("recordings");
-            fs::create_dir_all(&output_dir)?;
             app.manage(ManagedCamera::new(CameraManager::new(output_dir)));
+            app.manage(ManagedInit::default());
+            app.manage(ManagedModelPool::default());
             Ok(())
         })
         .on_window_event(|window, event| {
-            if matches!(event, WindowEvent::Destroyed) {
+            if window.label() == "main" && matches!(event, WindowEvent::Destroyed) {
                 let manager = window.state::<ManagedCamera>();
                 if let Ok(mut manager) = manager.0.lock()
                     && let Err(error) = manager.close()
@@ -33,6 +36,12 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            commands::initialize,
+            commands::is_initialized,
+            commands::get_initial_snapshot,
+            commands::save_config,
+            commands::finish_initialization,
+            commands::restart_app,
             commands::list_cameras,
             commands::open_camera,
             commands::close_camera,

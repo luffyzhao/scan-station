@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, watch } from "vue";
+import { invoke } from "@tauri-apps/api/core";
 import AppHeader from "./components/AppHeader.vue";
 import AlertBar from "./components/AlertBar.vue";
 import CameraStage from "./components/CameraStage.vue";
@@ -11,10 +12,14 @@ import DetectionTable from "./components/DetectionTable.vue";
 import { useCamera } from "./composables/useCamera";
 import { useMonitor } from "./composables/useMonitor";
 import { useImageScan } from "./composables/useImageScan";
+import type { InitialSnapshot } from "./types";
+
+const props = defineProps<{ snapshot?: InitialSnapshot | null }>();
 
 // 组合根：状态全部来自 composable，模板只做组件组装。
-const camera = useCamera();
-const monitor = useMonitor(camera);
+// 自检阶段已枚举过的设备与读过的配置直接注入，主窗口不再重复这些耗时操作。
+const camera = useCamera(props.snapshot ?? undefined);
+const monitor = useMonitor(camera, props.snapshot?.config);
 // 图片扫码复用监听面板的模型配置（路径/置信度/IoU）。
 const imageScan = useImageScan({
   modelPath: monitor.monitorModelPath,
@@ -27,6 +32,25 @@ const canStartRecording = computed(
 );
 const stageDeviceName = computed(
   () => camera.status.value?.deviceName ?? camera.selectedDevice.value?.name ?? "",
+);
+
+// 参数变更后回写 config.json；300ms 防抖，避免输入框逐字触发磁盘写入。
+let configSaveTimer: number | undefined;
+watch(
+  [monitor.monitorModelPath, monitor.monitorConfidence, monitor.monitorIou, camera.rtspUrl],
+  () => {
+    window.clearTimeout(configSaveTimer);
+    configSaveTimer = window.setTimeout(() => {
+      void invoke("save_config", {
+        config: {
+          modelPath: monitor.monitorModelPath.value,
+          confidence: monitor.monitorConfidence.value,
+          iou: monitor.monitorIou.value,
+          rtspUrl: camera.rtspUrl.value,
+        },
+      }).catch(() => undefined);
+    }, 300);
+  },
 );
 </script>
 

@@ -5,6 +5,7 @@ import { openPath } from "@tauri-apps/plugin-opener";
 import type {
   CameraDevice,
   CameraPreview,
+  InitialSnapshot,
   CameraSource,
   CameraStatus,
   MonitorStatus,
@@ -32,16 +33,16 @@ function storeRtspUrl(url: string) {
 }
 
 /** 摄像头会话：设备枚举、打开/关闭、状态轮询、预览事件、录制与操作锁。 */
-export function useCamera() {
-  const devices = ref<CameraDevice[]>([]);
-  const selectedDeviceIndex = ref(-1);
+export function useCamera(snapshot?: InitialSnapshot) {
+  const devices = ref<CameraDevice[]>(snapshot?.cameras ?? []);
+  const selectedDeviceIndex = ref(snapshot?.cameras[0]?.index ?? -1);
   const selectedFormatIndex = ref(-1);
   const width = ref(640);
   const height = ref(480);
   const fps = ref(30);
   /** 信号源类型：本机采集设备，或局域网 RTSP 摄像头。 */
   const sourceMode = ref<"device" | "rtsp">("device");
-  const rtspUrl = ref(readStoredRtspUrl());
+  const rtspUrl = ref(snapshot?.config.rtspUrl || readStoredRtspUrl());
   const status = ref<CameraStatus | null>(null);
   const cameraOpen = ref(false);
   const previewUrl = ref("");
@@ -371,7 +372,9 @@ export function useCamera() {
 
   onMounted(() => {
     void setupPreviewListener();
-    void refreshDevices();
+    // 自检阶段已枚举过设备，直接复用快照；无快照（浏览器预览）时才重新枚举。
+    if (!snapshot) void refreshDevices();
+    else if (snapshot.cameras.length === 0) void refreshDevices();
     void pollStatus();
     statusTimer = window.setInterval(() => void pollStatus(), 1000);
   });

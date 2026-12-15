@@ -28,7 +28,9 @@ crossbeam-channel = "0.5"
 base64 = "0.22"
 thiserror = "2"
 ffmpeg-next = { version = "9.1.0", default-features = false, features = ["codec", "format", "software-scaling"] }
-ultralytics-inference = { version = "0.0.68", default-features = false }
+# cuda：注册 CUDA ExecutionProvider，有 NVIDIA GPU 时走 GPU 推理。
+# default-features=false 去掉 annotate/visualize 等无关依赖；不启用 cuda-preprocess，避免 cudarc/TensorRT 重依赖。
+ultralytics-inference = { version = "0.0.68", default-features = false, features = ["cuda"] }
 imageproc = { version = "0.27", default-features = false }
 zedbar = { version = "0.7.0", default-features = false, features = ["image", "ean", "code128", "code39", "code93", "codabar", "databar", "i25"] }
 

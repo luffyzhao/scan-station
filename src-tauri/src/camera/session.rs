@@ -6,6 +6,7 @@ use super::types::{
 };
 use crate::monitor::{
     BarcodeDetection, MonitorRequest, MonitorStatus, MonitorWorker, SharedMonitorStatus,
+    SharedYoloModel,
 };
 use crate::video::{EncoderConfig, FfmpegEncoder, VideoEncoder, warm_encoder_cache};
 use base64::Engine;
@@ -44,6 +45,7 @@ type CommandResponse = Sender<Result<RecordingResult, String>>;
 enum ControlCommand {
     StartMonitoring {
         request: MonitorRequest,
+        model: SharedYoloModel,
         response: Sender<Result<MonitorStatus, String>>,
     },
     StopMonitoring {
@@ -321,10 +323,18 @@ impl CameraSession {
             .map_err(|_| "停止录制时编码线程异常退出".to_string())?
     }
 
-    pub fn start_monitoring(&self, request: MonitorRequest) -> Result<MonitorStatus, String> {
+    pub fn start_monitoring(
+        &self,
+        request: MonitorRequest,
+        model: SharedYoloModel,
+    ) -> Result<MonitorStatus, String> {
         let (response, result) = bounded(1);
         self.control_tx
-            .send(ControlCommand::StartMonitoring { request, response })
+            .send(ControlCommand::StartMonitoring {
+                request,
+                model,
+                response,
+            })
             .map_err(|_| "摄像头处理线程已停止".to_string())?;
         result
             .recv()
@@ -447,11 +457,15 @@ impl CameraManager {
             .stop_recording()
     }
 
-    pub fn start_monitoring(&self, request: MonitorRequest) -> Result<MonitorStatus, String> {
+    pub fn start_monitoring(
+        &self,
+        request: MonitorRequest,
+        model: SharedYoloModel,
+    ) -> Result<MonitorStatus, String> {
         self.session
             .as_ref()
             .ok_or_else(|| "请先打开摄像头".to_string())?
-            .start_monitoring(request)
+            .start_monitoring(request, model)
     }
 
     pub fn stop_monitoring(&self) -> Result<(), String> {
@@ -597,12 +611,16 @@ fn handle_control(
     monitor_status: &SharedMonitorStatus,
 ) -> bool {
     match command {
-        ControlCommand::StartMonitoring { request, response } => {
+        ControlCommand::StartMonitoring {
+            request,
+            model,
+            response,
+        } => {
             if monitor.is_some() {
                 let _ = response.send(Err("条码监听已经在运行".into()));
                 return false;
             }
-            match MonitorWorker::start(request, Arc::clone(monitor_status)) {
+            match MonitorWorker::start(request, Arc::clone(monitor_status), model) {
                 Ok(worker) => {
                     *monitor = Some(worker);
                     let snapshot = monitor_status

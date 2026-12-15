@@ -1,4 +1,5 @@
 use super::decoder::{RoiDecoder, TextDeduplicator};
+use super::model_pool::SharedYoloModel;
 use super::tracker::{
     DROP_MISS_STREAK, Track, intersection_over_union, lost_reason, track_decode,
     update_window_streak,
@@ -10,7 +11,6 @@ use super::types::{
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use image::{DynamicImage, ImageBuffer, Rgb, RgbImage};
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -25,29 +25,19 @@ pub struct MonitorWorker {
 }
 
 impl MonitorWorker {
-    pub fn start(request: MonitorRequest, status: SharedMonitorStatus) -> Result<Self, String> {
+    /// 模型由调用方从池里取出（可能已在启动窗口预热加载），此处绝不阻塞在模型加载上。
+    pub fn start(
+        request: MonitorRequest,
+        status: SharedMonitorStatus,
+        model: SharedYoloModel,
+    ) -> Result<Self, String> {
         request.validate()?;
-        let mut request = request;
-        let original_path = request.model_path.clone();
-        request.model_path = resolve_model_path(&original_path)
-            .to_string_lossy()
-            .into_owned();
-        if !Path::new(&request.model_path).is_file()
-            && !Path::new(&original_path)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("yolo"))
-        {
-            return Err(format!(
-                "模型文件不存在：{original_path}（已检查项目根目录、models 和 src-tauri，请放置模型或填写完整路径）"
-            ));
-        }
         let (frame_tx, frame_rx) = bounded::<RgbFrame>(1);
         let (stop_tx, stop_rx) = bounded::<()>(1);
         let (ready_tx, ready_rx) = bounded::<Result<(), String>>(1);
         let join = thread::Builder::new()
             .name("barcode-yolo-monitor".into())
-            .spawn(move || run_inference(request, status, frame_rx, stop_rx, ready_tx))
+            .spawn(move || run_inference(request, status, model, frame_rx, stop_rx, ready_tx))
             .map_err(|error| format!("启动条码监听线程失败：{error}"))?;
 
         match ready_rx.recv() {
@@ -283,35 +273,28 @@ fn scene_sample(frame: &RgbFrame) -> Vec<u8> {
 fn run_inference(
     request: MonitorRequest,
     status: SharedMonitorStatus,
+    model: SharedYoloModel,
     frame_rx: Receiver<RgbFrame>,
     stop_rx: Receiver<()>,
     ready_tx: Sender<Result<(), String>>,
 ) {
-    let config = InferenceConfig::new()
-        .with_confidence(request.confidence)
-        .with_iou(request.iou);
-    let mut model = match YOLOModel::load_with_config(&request.model_path, config) {
-        Ok(model) => {
-            if let Ok(mut current) = status.write() {
-                current.running = true;
-                current.last_error = None;
-            }
-            let _ = ready_tx.send(Ok(()));
-            model
-        }
-        Err(error) => {
-            let message = format!("加载条码 ONNX 模型失败：{error}");
-            if let Ok(mut current) = status.write() {
-                current.running = false;
-                current.last_error = Some(message.clone());
-            }
-            let _ = ready_tx.send(Err(message));
+    // 模型已由命令层从池中加载好并传入，监听线程只做短暂锁推理，不再阻塞在加载上。
+    if let Ok(mut current) = status.write() {
+        current.running = true;
+        current.last_error = None;
+    }
+    let _ = ready_tx.send(Ok(()));
+
+    // 按模型类别名配置解码器（只启用对应码制），整个监听周期复用。
+    // names 在构造时复制到解码器，不长期持有模型锁。
+    let names = match model.lock() {
+        Ok(guard) => guard.names().clone(),
+        Err(_) => {
+            eprintln!("条码监听：模型锁已损坏");
             return;
         }
     };
-
-    // 按模型类别名配置解码器（只启用对应码制），整个监听周期复用。
-    let mut decoder = RoiDecoder::new(model.names());
+    let mut decoder = RoiDecoder::new(&names);
     let mut deduplicator = TextDeduplicator::default();
     let mut scheduler = YoloScheduler::new();
     let mut scene = SceneMonitor::new();
@@ -369,7 +352,11 @@ fn run_inference(
                         Gate::Run(reason) => {
                             trigger_reason = Some(reason);
                             let started = Instant::now();
-                            match predict_frame(&mut model, &frame, scan_window) {
+                            let prediction = model
+                                .lock()
+                                .map_err(|_| "模型锁已损坏".to_string())
+                                .and_then(|mut guard| predict_frame(&mut guard, &frame, scan_window));
+                            match prediction {
                                 Ok(detections) => {
                                     let inference = started.elapsed();
                                     inference_ms = Some(inference.as_millis() as u64);

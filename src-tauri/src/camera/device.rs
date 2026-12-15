@@ -121,7 +121,7 @@ const fn frame_format_rank(format: FrameFormat) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::types::CameraSource;
+    use super::super::types::CameraSource;
     use super::*;
     use nokhwa::utils::Resolution;
 

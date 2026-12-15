@@ -1,15 +1,15 @@
 import { computed, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import type { MonitorStatus } from "../types";
+import type { AppConfig, MonitorStatus } from "../types";
 import type { CameraContext } from "./useCamera";
 
 /** 条码监听：模型参数、启动/停止与统计文本。识别区由后端固定为居中 640×640。 */
-export function useMonitor(camera: CameraContext) {
+export function useMonitor(camera: CameraContext, config?: AppConfig) {
   const { status, cameraOpen, busy, operation, errorMessage, clearError, disposed } = camera;
 
-  const monitorModelPath = ref("models/barcode-yolo.onnx");
-  const monitorConfidence = ref(0.6);
-  const monitorIou = ref(0.45);
+  const monitorModelPath = ref(config?.modelPath ?? "models/barcode-yolo.onnx");
+  const monitorConfidence = ref(config?.confidence ?? 0.6);
+  const monitorIou = ref(config?.iou ?? 0.45);
 
   const monitorRunning = computed(() => status.value?.monitor.running ?? false);
   const monitorDetections = computed(() => status.value?.monitor.detections ?? []);

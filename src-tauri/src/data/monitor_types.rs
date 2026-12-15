@@ -1,15 +1,24 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+use crate::data::config::AppConfig;
+
+/// 监听参数：纯内部结构，由后端从 config.json 构建，不再接受前端传参。
+#[derive(Debug, Clone)]
 pub struct MonitorRequest {
-    #[serde(default = "default_model_path")]
     pub model_path: String,
-    #[serde(default = "default_confidence")]
     pub confidence: f32,
-    #[serde(default = "default_iou")]
     pub iou: f32,
+}
+
+impl From<&AppConfig> for MonitorRequest {
+    fn from(config: &AppConfig) -> Self {
+        Self {
+            model_path: config.model_path.clone(),
+            confidence: config.confidence,
+            iou: config.iou,
+        }
+    }
 }
 
 /// YOLO 识别区上限：子窗口每维最大 640 像素。
@@ -32,15 +41,15 @@ pub fn centered_scan_window(frame_width: u32, frame_height: u32) -> Option<(u32,
     ))
 }
 
-fn default_model_path() -> String {
+pub(crate) fn default_model_path() -> String {
     "models/barcode-yolo.onnx".into()
 }
 
-const fn default_confidence() -> f32 {
+pub(crate) const fn default_confidence() -> f32 {
     0.6
 }
 
-const fn default_iou() -> f32 {
+pub(crate) const fn default_iou() -> f32 {
     0.45
 }
 

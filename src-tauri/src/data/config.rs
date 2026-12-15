@@ -1,9 +1,13 @@
 //! 用户配置：持久化到 app config 目录下的 config.json。
+//! 监听参数（modelPath/confidence/iou）只在这里编辑，前端不展示、不传参；
+//! 前端唯一回写的字段是 rtspUrl。
 
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
+
+use super::monitor_types::{default_confidence, default_iou, default_model_path};
 
 /// 用户配置，持久化到 app config 目录下的 config.json。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,16 +21,6 @@ pub struct AppConfig {
     pub iou: f32,
     #[serde(default)]
     pub rtsp_url: String,
-}
-
-fn default_model_path() -> String {
-    "models/barcode-yolo.onnx".into()
-}
-fn default_confidence() -> f32 {
-    0.6
-}
-fn default_iou() -> f32 {
-    0.45
 }
 
 impl Default for AppConfig {

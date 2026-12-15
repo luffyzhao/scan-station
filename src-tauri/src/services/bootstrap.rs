@@ -114,11 +114,7 @@ pub fn run(
     emit(app, 2, "资源预热", "running", "预热编码器并加载条码模型");
     warm_encoder_cache();
     let mut config = AppConfig::load(app);
-    let model_request = MonitorRequest {
-        model_path: config.model_path.clone(),
-        confidence: config.confidence,
-        iou: config.iou,
-    };
+    let model_request = MonitorRequest::from(&config);
     let model_path = resolve_model_path(&config.model_path);
     let mut model_ready = false;
     if model_path.is_file() {
@@ -141,7 +137,7 @@ pub fn run(
         }
     } else {
         warnings.push(format!(
-            "未找到条码模型：{}（可在页面中修改路径）",
+            "未找到条码模型：{}（可编辑 config.json 修改路径）",
             config.model_path
         ));
         emit(app, 2, "资源预热", "warn", "条码模型未找到，跳过预热");

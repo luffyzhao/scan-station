@@ -19,13 +19,9 @@ const props = defineProps<{ snapshot?: InitialSnapshot | null }>();
 // 组合根：状态全部来自 composable，模板只做组件组装。
 // 自检阶段已枚举过的设备与读过的配置直接注入，主窗口不再重复这些耗时操作。
 const camera = useCamera(props.snapshot ?? undefined);
-const monitor = useMonitor(camera, props.snapshot?.config);
-// 图片扫码复用监听面板的模型配置（路径/置信度/IoU）。
-const imageScan = useImageScan({
-  modelPath: monitor.monitorModelPath,
-  confidence: monitor.monitorConfidence,
-  iou: monitor.monitorIou,
-});
+// 监听参数（模型路径/置信度/IoU）只认 config.json，由后端在启动时读取，前端不传参。
+const monitor = useMonitor(camera);
+const imageScan = useImageScan();
 
 const canStartRecording = computed(
   () => camera.cameraOpen.value && camera.status.value?.state === "capturing",
@@ -34,24 +30,14 @@ const stageDeviceName = computed(
   () => camera.status.value?.deviceName ?? camera.selectedDevice.value?.name ?? "",
 );
 
-// 参数变更后回写 config.json；300ms 防抖，避免输入框逐字触发磁盘写入。
+// RTSP 地址是前端唯一回写 config.json 的字段；300ms 防抖，避免输入框逐字触发磁盘写入。
 let configSaveTimer: number | undefined;
-watch(
-  [monitor.monitorModelPath, monitor.monitorConfidence, monitor.monitorIou, camera.rtspUrl],
-  () => {
-    window.clearTimeout(configSaveTimer);
-    configSaveTimer = window.setTimeout(() => {
-      void invoke("save_config", {
-        config: {
-          modelPath: monitor.monitorModelPath.value,
-          confidence: monitor.monitorConfidence.value,
-          iou: monitor.monitorIou.value,
-          rtspUrl: camera.rtspUrl.value,
-        },
-      }).catch(() => undefined);
-    }, 300);
-  },
-);
+watch(camera.rtspUrl, () => {
+  window.clearTimeout(configSaveTimer);
+  configSaveTimer = window.setTimeout(() => {
+    void invoke("save_rtsp_url", { url: camera.rtspUrl.value }).catch(() => undefined);
+  }, 300);
+});
 </script>
 
 <template>
@@ -70,6 +56,7 @@ watch(
           :preview-url="camera.previewUrl.value"
           :frame-width="monitor.frameWidth.value"
           :frame-height="monitor.frameHeight.value"
+          :detections="camera.detections.value"
           :device-name="stageDeviceName"
           :camera-open="camera.cameraOpen.value"
           :can-open="camera.canOpen.value"
@@ -125,12 +112,8 @@ watch(
             @open-file="camera.openRecording"
           />
           <MonitorPanel
-            v-model:model-path="monitor.monitorModelPath.value"
-            v-model:confidence="monitor.monitorConfidence.value"
-            v-model:iou="monitor.monitorIou.value"
             :monitor-running="monitor.monitorRunning.value"
             :monitor-state-text="monitor.monitorStateText.value"
-            :monitor-config-locked="monitor.monitorConfigLocked.value"
             :busy="camera.busy.value"
             :camera-open="camera.cameraOpen.value"
             :operation="camera.operation.value"

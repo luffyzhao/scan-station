@@ -1,24 +1,14 @@
-import { computed, ref } from "vue";
+import { computed } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import type { AppConfig, MonitorStatus } from "../types";
+import type { MonitorStatus } from "../types";
 import type { CameraContext } from "./useCamera";
 
-/** 条码监听：模型参数、启动/停止与统计文本。识别区由后端固定为居中 640×640。 */
-export function useMonitor(camera: CameraContext, config?: AppConfig) {
+/** 条码监听：启动/停止与统计文本。模型参数（路径/置信度/IoU）由后端从 config.json 读取，前端不展示。识别区由后端固定为居中 640×640。 */
+export function useMonitor(camera: CameraContext) {
   const { status, cameraOpen, busy, operation, errorMessage, clearError, disposed } = camera;
-
-  const monitorModelPath = ref(config?.modelPath ?? "models/barcode-yolo.onnx");
-  const monitorConfidence = ref(config?.confidence ?? 0.6);
-  const monitorIou = ref(config?.iou ?? 0.45);
 
   const monitorRunning = computed(() => status.value?.monitor.running ?? false);
   const monitorDetections = computed(() => status.value?.monitor.detections ?? []);
-  const monitorConfigLocked = computed(
-    () =>
-      monitorRunning.value ||
-      operation.value === "monitor-start" ||
-      operation.value === "monitor-stop",
-  );
   const monitorStateText = computed(() => {
     if (operation.value === "monitor-start") return "正在启动…";
     if (operation.value === "monitor-stop") return "正在停止…";
@@ -47,38 +37,10 @@ export function useMonitor(camera: CameraContext, config?: AppConfig) {
   async function startMonitoring() {
     if (busy.value || !cameraOpen.value || monitorRunning.value) return;
 
-    const modelPath = monitorModelPath.value.trim();
-    if (!modelPath) {
-      errorMessage.value = "请输入模型路径。";
-      return;
-    }
-    if (
-      !Number.isFinite(monitorConfidence.value) ||
-      monitorConfidence.value < 0 ||
-      monitorConfidence.value > 1
-    ) {
-      errorMessage.value = "置信度必须在 0 到 1 之间。";
-      return;
-    }
-    if (
-      !Number.isFinite(monitorIou.value) ||
-      monitorIou.value < 0 ||
-      monitorIou.value > 1
-    ) {
-      errorMessage.value = "IoU 必须在 0 到 1 之间。";
-      return;
-    }
-
     operation.value = "monitor-start";
     clearError();
     try {
-      const result = await invoke<MonitorStatus>("start_monitoring", {
-        request: {
-          modelPath,
-          confidence: monitorConfidence.value,
-          iou: monitorIou.value,
-        },
-      });
+      const result = await invoke<MonitorStatus>("start_monitoring");
       if (disposed.value) return;
       if (status.value) status.value.monitor = result;
     } catch (error) {
@@ -106,12 +68,8 @@ export function useMonitor(camera: CameraContext, config?: AppConfig) {
   }
 
   return {
-    monitorModelPath,
-    monitorConfidence,
-    monitorIou,
     monitorRunning,
     monitorDetections,
-    monitorConfigLocked,
     monitorStateText,
     monitorModeText,
     lastInferenceText,

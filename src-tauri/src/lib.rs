@@ -44,7 +44,7 @@ pub fn run() {
             commands::init::initialize,
             commands::init::is_initialized,
             commands::init::get_initial_snapshot,
-            commands::init::save_config,
+            commands::init::save_rtsp_url,
             commands::init::finish_initialization,
             commands::init::restart_app,
             commands::camera::list_cameras,

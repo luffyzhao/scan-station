@@ -1,22 +1,18 @@
-import { computed, onBeforeUnmount, ref, type Ref } from "vue";
+import { computed, onBeforeUnmount, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import type { ImageScanResult } from "../types";
 
 /**
  * 图片扫码：上传静态图片，走后端 YOLO 全图检测 → ROI 解码的完整流程。
- * 模型参数复用条码监听面板的配置；识别区不适用（上传图整幅送检）。
+ * 模型参数与监听一致，由后端从 config.json 读取；识别区不适用（上传图整幅送检）。
  */
-export function useImageScan(options: {
-  modelPath: Ref<string>;
-  confidence: Ref<number>;
-  iou: Ref<number>;
-}) {
+export function useImageScan() {
   const previewUrl = ref("");
   const fileName = ref("");
   const scanning = ref(false);
   const result = ref<ImageScanResult | null>(null);
   const errorMessage = ref("");
-  /** 保留最近一次文件，改完模型参数可直接重新解析。 */
+  /** 保留最近一次文件，改完 config.json 里的模型参数可直接重新解析。 */
   let lastFile: File | null = null;
 
   const detections = computed(() => result.value?.detections ?? []);
@@ -33,11 +29,6 @@ export function useImageScan(options: {
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
       result.value = await invoke<ImageScanResult>("scan_image", {
-        request: {
-          modelPath: options.modelPath.value.trim(),
-          confidence: options.confidence.value,
-          iou: options.iou.value,
-        },
         image: Array.from(bytes),
       });
     } catch (error) {

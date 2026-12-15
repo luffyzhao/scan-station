@@ -100,7 +100,7 @@ export interface InitProgress {
   detail: string;
 }
 
-/** 用户配置，启动时从 config.json 恢复，参数变更后回写。 */
+/** 用户配置，启动时从 config.json 恢复；前端只回写 rtspUrl，监听参数只能手改配置文件。 */
 export interface AppConfig {
   modelPath: string;
   confidence: number;

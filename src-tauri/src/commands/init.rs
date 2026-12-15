@@ -47,10 +47,16 @@ pub fn get_initial_snapshot(init: State<'_, ManagedInit>) -> Result<InitialSnaps
     })
 }
 
-/// 用户改动监听参数后回写 config.json。
+/// RTSP 地址是前端唯一可编辑的持久化字段：单独更新，
+/// 监听参数只能手改 config.json，绝不能被前端的默认值覆盖回去。
 #[tauri::command]
-pub async fn save_config(app: AppHandle, config: AppConfig) -> Result<(), String> {
-    run_blocking(move || config.save(&app)).await
+pub async fn save_rtsp_url(app: AppHandle, url: String) -> Result<(), String> {
+    run_blocking(move || {
+        let mut config = AppConfig::load(&app);
+        config.rtsp_url = url.trim().to_string();
+        config.save(&app)
+    })
+    .await
 }
 
 #[tauri::command]

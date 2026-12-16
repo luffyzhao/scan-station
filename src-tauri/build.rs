@@ -2,7 +2,34 @@ fn main() {
     println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
     #[cfg(windows)]
     copy_ffmpeg_dlls();
+    delay_load_ffmpeg_dlls();
     tauri_build::build()
+}
+
+/// 安装布局把 FFmpeg 运行库放在 exe 同级目录（见 tauri.conf.json
+/// bundle.resources 映射），与开发环境一致，走默认 DLL 搜索顺序。
+/// 这些 DLL 改为延迟加载，进程启动时不会立即解析，避免"找不到 DLL"失败。
+/// 仅 Windows MSVC 工具链生效（Android 交叉编译走其他目标，不受影响）。
+fn delay_load_ffmpeg_dlls() {
+    let is_windows_msvc = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    if !is_windows_msvc {
+        return;
+    }
+    // 与 .vendor/ffmpeg 的 DLL 版本保持同步；版本号变更时此处一并更新。
+    const FFMPEG_DLLS: [&str; 7] = [
+        "avcodec-62",
+        "avdevice-62",
+        "avfilter-11",
+        "avformat-62",
+        "avutil-60",
+        "swresample-6",
+        "swscale-9",
+    ];
+    for dll in FFMPEG_DLLS {
+        println!("cargo:rustc-link-arg=/DELAYLOAD:{dll}.dll");
+    }
+    println!("cargo:rustc-link-lib=delayimp");
 }
 
 #[cfg(windows)]

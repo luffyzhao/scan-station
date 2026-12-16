@@ -47,6 +47,7 @@ fn emit(app: &AppHandle, step: u8, label: &str, status: &str, detail: impl Into<
 }
 
 /// Windows 下检查可执行文件同目录是否有 FFmpeg 运行库；其他平台视为就绪。
+/// 开发与安装布局一致：DLL 都放在 exe 同级（build.rs 复制 / bundle.resources 映射）。
 fn ffmpeg_runtime_ready() -> bool {
     #[cfg(target_os = "windows")]
     {

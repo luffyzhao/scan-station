@@ -1,6 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "luffy-workstation",
+  "productName": "视觉检测工作台",
+  "mainBinaryName": "视觉检测工作台",
   "version": "0.1.0",
   "identifier": "com.luffy.luffy-workstation",
   "build": {
@@ -37,7 +38,26 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["msi"],
+    "windows": {
+      "wix": {
+        "language": "zh-CN",
+        "template": "wix/main.wxs",
+        "bannerPath": "wix/images/banner.bmp",
+        "dialogImagePath": "wix/images/dialog.bmp",
+        "upgradeCode": "5B5E246B-3FF5-56D5-AEE8-F78243685D8D"
+      }
+    },
+    "resources": {
+      "../models/barcode-yolo.onnx": "models/barcode-yolo.onnx",
+      "../.vendor/ffmpeg/bin/avcodec-62.dll": "avcodec-62.dll",
+      "../.vendor/ffmpeg/bin/avdevice-62.dll": "avdevice-62.dll",
+      "../.vendor/ffmpeg/bin/avfilter-11.dll": "avfilter-11.dll",
+      "../.vendor/ffmpeg/bin/avformat-62.dll": "avformat-62.dll",
+      "../.vendor/ffmpeg/bin/avutil-60.dll": "avutil-60.dll",
+      "../.vendor/ffmpeg/bin/swresample-6.dll": "swresample-6.dll",
+      "../.vendor/ffmpeg/bin/swscale-9.dll": "swscale-9.dll"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

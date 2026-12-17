@@ -56,6 +56,8 @@ Track 的建/删只看 YOLO 关联：连续 3 次未命中或连续 3 次越出�
 
 解码成功可POST到业务系统。链路分两级：监听线程只做 `try_send` 进内存事件队列（默认容量 256，满则丢弃计数，绝不阻塞识别），常驻 `upload-worker` 线程串行消费——查 SQLite 历史表做持久幂等（同一文本只发一次）、POST、落库。SQLite 任务表（`app 配置目录/uploads.sqlite3`，WAL）负责崩溃恢复：中途杀进程，投递中的任务下次启动自动重置重投。
 
+worker 额外做一层连续重复抑制：记住上一次提交的条码文本，新候选与之相同则直接丢弃（计入 `dropped`），不查库不 POST；仅相邻两次相同才算重复（A→B→A 的第三个 A 保留），状态重启后重置，跨重启去重仍由持久幂等负责。
+
 - **投递语义 at-least-once**：网络/超时/5xx/429 指数退避重试（默认 3 次，含首次），HTTP 2xx 即成功——业务 `status=error` 只影响界面着色与播报，不重试；其余 4xx 直接判终态失败。重试耗尽转死信，可用 `replay_dead_uploads` 手动重放（自动生成新 `eventId`）。
 - **端到端幂等**：请求头 `Idempotency-Key: base64(条码文本)`（文本可能含 GS1 控制字符，必须编码入头），客户端重试与服务端去重都靠它。
 - **响应展示**：回包 `message` 截断 50 字用 sherpa-onnx 离线 TTS 播报（VITS 中文模型，rodio 输出，独立线程，`voiceEnabled=false` 关闭）；`data`（`Record<string,string[]>`）各数组按 key 顺序收集为 tips（最多 5 条）显示在监听面板。
@@ -235,3 +237,11 @@ systemctl --user enable --now luffy-workstation.service
 - 条码监听只解一维码，不识别二维码。
 - 动态链接 FFmpeg（GPL 构建），DLL 随 MSI 安装，分发时需附带对应许可证文件。
 - 从设备真实格式中选择最接近请求的配置，同等条件下优先 MJPEG，再由 nokhwa 解码为 RGB24。
+
+## 开源许可证
+
+本项目自身代码采用 [MIT](./LICENSE) 协议。第三方依赖各有自己的许可证，不因本项目采用 MIT 而改变：
+
+- `ultralytics-inference` 为 AGPL-3.0，商业部署需评估开源义务或取得 Ultralytics 商业许可。
+- FFmpeg / libx264 为 GPL 构建，动态库随包分发时需附带对应许可证文件。
+- sherpa-onnx 引擎为 Apache-2.0，但模型权重有各自许可证（部分中文模型为 CC-BY-NC 禁止商用），商用前核对所用模型的 LICENSE。

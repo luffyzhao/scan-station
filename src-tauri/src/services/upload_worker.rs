@@ -248,6 +248,27 @@ fn note_db_failure(stats: &UploadStats, error: &str) {
     eprintln!("上传数据库故障：{error}");
 }
 
+/// 连续重复抑制：与上一次提交的条码文本相同则丢弃，否则记住本次文本。
+/// 只看"相邻两次"——A→B→A 的第三个 A 不算重复，仍走正常链路（持久幂等另行判断）。
+/// 状态由 worker 单线程独占，无需加锁；重启后重置（跨重启去重交给 DB 的 has_success）。
+fn drop_if_consecutive_duplicate(
+    last_upload_post: &mut Option<String>,
+    text: &str,
+    stats: &UploadStats,
+) -> bool {
+    if last_upload_post.as_deref() == Some(text) {
+        let dropped = stats.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        // 首条与每 100 条记一次，避免连续刷屏。用 {:?} 转义 GS1 控制字符。
+        if dropped == 1 || dropped % 100 == 0 {
+            eprintln!("连续重复条码 {text:?}，丢弃候选事件（累计丢弃 {dropped} 条）");
+        }
+        true
+    } else {
+        *last_upload_post = Some(text.to_string());
+        false
+    }
+}
+
 fn refresh_counts(db: Option<&UploadDb>, stats: &UploadStats) {
     if let Some(db) = db
         && let Ok((pending, dead)) = db.counts()
@@ -544,6 +565,8 @@ fn run(
     refresh_counts(db.as_ref(), &stats);
     // fail-closed 且 DB 不可用时的暂存（有界，超出按丢弃计数）。
     let mut backlog: Vec<UploadCandidate> = Vec::new();
+    // 连续重复抑制的"上一次提交文本"，worker 独占。
+    let mut last_upload_post: Option<String> = None;
     let mut shutdown = false;
 
     while !shutdown {
@@ -569,6 +592,9 @@ fn run(
         }
 
         while let Ok(candidate) = data_rx.try_recv() {
+            if drop_if_consecutive_duplicate(&mut last_upload_post, &candidate.text, &stats) {
+                continue;
+            }
             handle_candidate(
                 candidate, &mut db, &db_path, &config, &url, &stats, &voice, &mut backlog,
             );
@@ -608,6 +634,9 @@ fn run(
 
         // 200ms tick：兼顾关停响应、退避到点与新候选到达；未配置地址时仅保活。
         if let Ok(candidate) = data_rx.recv_timeout(Duration::from_millis(200)) {
+            if drop_if_consecutive_duplicate(&mut last_upload_post, &candidate.text, &stats) {
+                continue;
+            }
             handle_candidate(
                 candidate, &mut db, &db_path, &config, &url, &stats, &voice, &mut backlog,
             );
@@ -672,6 +701,36 @@ mod tests {
         };
         head.push(summary);
         head
+    }
+
+    #[test]
+    fn consecutive_duplicate_is_dropped_but_interleaved_is_kept() {
+        let stats = UploadStats::default();
+        let mut last: Option<String> = None;
+
+        // 首次提交：记住，不丢弃。
+        assert!(!drop_if_consecutive_duplicate(&mut last, "A", &stats));
+        assert_eq!(last.as_deref(), Some("A"));
+        assert_eq!(stats.dropped.load(Ordering::Relaxed), 0);
+
+        // 紧邻的相同文本：丢弃，last 不变。
+        assert!(drop_if_consecutive_duplicate(&mut last, "A", &stats));
+        assert_eq!(last.as_deref(), Some("A"));
+        assert_eq!(stats.dropped.load(Ordering::Relaxed), 1);
+
+        // 连续多个相同都丢。
+        assert!(drop_if_consecutive_duplicate(&mut last, "A", &stats));
+        assert_eq!(stats.dropped.load(Ordering::Relaxed), 2);
+
+        // 换成 B：记住，不丢弃。
+        assert!(!drop_if_consecutive_duplicate(&mut last, "B", &stats));
+        assert_eq!(last.as_deref(), Some("B"));
+        assert_eq!(stats.dropped.load(Ordering::Relaxed), 2);
+
+        // A→B→A 的第三个 A 不是相邻重复：保留。
+        assert!(!drop_if_consecutive_duplicate(&mut last, "A", &stats));
+        assert_eq!(last.as_deref(), Some("A"));
+        assert_eq!(stats.dropped.load(Ordering::Relaxed), 2);
     }
 
     #[test]

@@ -4,8 +4,9 @@ After=graphical-session.target
 
 [Service]
 Type=simple
-# deb 安装后可执行文件通常位于 /usr/bin；AppImage 场景请改为你的实际路径。
-ExecStart=/usr/bin/视觉检测工作台
+# Linux 可执行文件名固定英文 luffy-workstation（tauri.linux.conf.json 的
+# mainBinaryName 覆盖）；deb 安装后位于 /usr/bin，AppImage 场景请改为实际路径。
+ExecStart=/usr/bin/luffy-workstation
 Restart=on-failure
 RestartSec=3
 # 音频设备、摄像头需要用户会话；不要写成 system service。

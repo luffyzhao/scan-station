@@ -21,6 +21,12 @@
     bundle.resources 的映射实现（{{resources}} 渲染），不经本模板改动。
   - 安装界面横幅/大图：tauri.conf.json 的 wix.banner / wix.dialogImage
     经 {{banner_path}} / {{dialog_image_path}} 注入。
+  - 安装目录固定英文名 "Luffy Workstation"：exe 保持中文名（mainBinaryName），
+    安装路径不含中文，规避个别运行库对非 ASCII 路径的兼容问题。
+  - 开机自启：HKCU\...\CurrentVersion\Run 写 exe 绝对路径（AutoStart 组件），
+    卸载时随组件自动移除。
+  - 桌面快捷方式：官方模板自带（ApplicationShortcutDesktop），首次安装创建、
+    升级时按"用户仍保留才重建"处理。
 -->
 
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
@@ -139,7 +145,8 @@
                 </Component>
             </Directory>
             <Directory Id="$(var.PlatformProgramFilesFolder)" Name="PFiles">
-                <Directory Id="INSTALLDIR" Name="{{product_name}}"/>
+                <!-- 安装目录固定英文：exe 是中文名，路径里不出现中文 -->
+                <Directory Id="INSTALLDIR" Name="Luffy Workstation"/>
             </Directory>
             <Directory Id="ProgramMenuFolder">
                 <Directory Id="ApplicationProgramsFolder" Name="{{product_name}}"/>
@@ -176,6 +183,16 @@
                 </ProgId>
                 {{/each~}}
                 {{/each~}}
+            </Component>
+            <!-- 开机自启：登录后启动 exe。[!Path] 在安装期解析为 exe 绝对路径，
+                 卸载时随组件移除该注册表值。 -->
+            <Component Id="AutoStart" Guid="*" Win64="$(var.Win64)">
+                <RegistryValue Root="HKCU"
+                               Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                               Name="{{product_name}}"
+                               Type="string"
+                               Value="&quot;[!Path]&quot;"
+                               KeyPath="yes" />
             </Component>
             {{#each binaries as |bin| ~}}
             <Component Id="{{ bin.id }}" Guid="{{bin.guid}}" Win64="$(var.Win64)">
@@ -268,6 +285,7 @@
                 <ComponentRef Id="CMP_UninstallShortcut" />
                 <ComponentRef Id="ApplicationShortcut" />
                 <ComponentRef Id="ApplicationShortcutDesktop" />
+                <ComponentRef Id="AutoStart" />
             </Feature>
 
             <Feature

@@ -1,4 +1,5 @@
 {
+  "mainBinaryName": "luffy-workstation",
   "bundle": {
     "targets": ["deb", "appimage"],
     "linux": {

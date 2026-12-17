@@ -177,7 +177,7 @@ pnpm tauri dev
 pnpm tauri build
 ```
 
-`bundle.targets` 固定为 `msi`。安装界面使用自定义 WiX 模板 `src-tauri/wix/main.wxs`，配 `wix/images/banner.bmp` 和 `dialog.bmp`；语言 `zh-CN`，产品名与可执行文件名均为中文「视觉检测工作台」，该名称会出现在安装目录、桌面快捷方式、开始菜单和注册表项；图标取 `bundle.icon` 中的 `icon.ico`。升级码固定，升级安装不会重复创建条目。
+`bundle.targets` 固定为 `msi`。安装界面使用自定义 WiX 模板 `src-tauri/wix/main.wxs`，配 `wix/images/banner.bmp` 和 `dialog.bmp`；语言 `zh-CN`，可执行文件名为中文「视觉检测工作台.exe」，安装目录固定英文 `Luffy Workstation`（路径不含中文，规避运行库兼容问题）；桌面快捷方式与开始菜单条目用产品名，首次安装自动创建桌面快捷方式；同时写入 HKCU `Run` 注册表项实现登录后开机自启，卸载时自动移除。图标取 `bundle.icon` 中的 `icon.ico`。升级码固定，升级安装不会重复创建条目。
 
 `bundle.resources` 映射：
 
@@ -192,7 +192,7 @@ pnpm tauri build
 | `is_initialized`         | 查询自检是否完成                                             |
 | `get_initial_snapshot`   | 取回自检阶段缓存的配置与设备列表                                     |
 | `save_rtsp_url`          | 回写 RTSP 地址到 config.json                              |
-| `finish_initialization`  | 关闭初始化窗口、显示主窗口                                        |
+| `finish_initialization`  | 解除初始化门闩（单窗口架构；失败后"跳过检查"也走这里）                    |
 | `restart_app`            | 重启应用                                                 |
 | `list_cameras`           | 枚举设备和支持的格式                                           |
 | `get_preview_stream_url` | 返回 MJPEG 流地址，前端 `<img>` 直连                           |

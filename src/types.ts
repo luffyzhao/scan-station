@@ -1,5 +1,7 @@
 // 与后端 DTO 对应的前端类型定义（serde camelCase），以及共享的识别区类型。
 
+import type { InjectionKey, Ref } from "vue";
+
 export interface CameraFormatDto {
   width: number;
   height: number;
@@ -32,6 +34,29 @@ export interface CameraStatus {
   outputPath?: string | null;
   lastError?: string | null;
   monitor: MonitorStatus;
+  /** 上传链路统计快照（轮询时并入；open_camera 等即时返回里可能缺省）。 */
+  upload?: UploadSnapshot;
+}
+
+/** 条码上传链路统计：属于常驻上传线程，不随监听/摄像头会话重置。 */
+export interface UploadSnapshot {
+  /** 已配置上传地址（功能总开关）。 */
+  enabled: boolean;
+  uploaded: number;
+  failed: number;
+  skipped: number;
+  dropped: number;
+  /** 积压中（pending + 投递中）。 */
+  pending: number;
+  /** 当前死信数（重放后归零）。 */
+  dead: number;
+  dbFailures: number;
+  lastUploadAt?: number | null;
+  lastError?: string | null;
+  lastResponseStatus?: string | null;
+  /** 最近一次响应的 tips（整体覆盖，不累积）。 */
+  tips: string[];
+  tipStatus?: "success" | "warn" | "error" | null;
 }
 
 export interface MonitorStatus {
@@ -74,16 +99,6 @@ export interface RecordingResult {
   durationMs: number;
 }
 
-/** 静态图片一次性扫描结果（上传图片 → YOLO 全图检测 → ROI 解码）。 */
-export interface ImageScanResult {
-  /** 解码后的图片真实宽高，用于检测框叠加层定位。 */
-  width: number;
-  height: number;
-  /** 单次 YOLO 全图推理耗时。 */
-  inferenceMs: number;
-  detections: BarcodeDetection[];
-}
-
 /** 预览元数据事件：图像本体走 MJPEG 流，事件只带 HUD 需要的尺寸与时间戳。 */
 export interface CameraPreview {
   width: number;
@@ -100,7 +115,7 @@ export interface InitProgress {
   detail: string;
 }
 
-/** 用户配置，启动时从 config.json 恢复；前端只回写 rtspUrl，监听参数与 previewWidth 只能手改配置文件。 */
+/** 用户配置，启动时从 config.json 恢复；前端只回写 rtspUrl 与 uploadUrl，其余字段只能手改配置文件。 */
 export interface AppConfig {
   modelPath: string;
   confidence: number;
@@ -108,6 +123,8 @@ export interface AppConfig {
   rtspUrl: string;
   /** MJPEG 预览目标宽度：0 表示不缩放（原图直出），改后重启生效。 */
   previewWidth: number;
+  /** 上传地址：空 = 关闭上传；只接受 http/https。Token 等高级项只手改 config.json，不回前端。 */
+  uploadUrl: string;
 }
 
 /** 初始化报告：自检结论 + 缓存的设备列表，交给 Splash 展示。 */
@@ -132,3 +149,27 @@ export type Operation =
   | "stop"
   | "monitor-start"
   | "monitor-stop";
+
+/** 顶栏覆盖层：信号源弹窗 / 上传设置弹窗 / 检测记录抽屉。 */
+export type OverlayName = "" | "source" | "upload" | "records";
+
+/** 顶栏会话状态（MainView 回写，App 持有）。 */
+export interface SessionStatus {
+  text: string;
+  cls: string;
+}
+
+/** 检测记录条目：前端从 camera-detections 事件累积（3s 去重窗口），仅会话内保存。 */
+export interface DetectionRecord {
+  id: number;
+  /** HH:MM:SS */
+  time: string;
+  text: string | null;
+  format: string | null;
+  confidence: number;
+  ok: boolean;
+  error?: string | null;
+}
+
+/** App → MainView 会话状态回写的 InjectionKey（避免循环依赖，放类型层）。 */
+export const SESSION_STATUS_KEY: InjectionKey<Ref<SessionStatus>> = Symbol("session-status");

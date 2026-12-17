@@ -21,17 +21,32 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# preserve_order：上传响应 data 的 tips 按 JSON key 出现顺序收集（Record<string,string[]>）。
+serde_json = { version = "1", features = ["preserve_order"] }
 nokhwa = { version = "0.10.11", default-features = false, features = ["input-native", "output-threaded"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 crossbeam-channel = "0.5"
+# 上传链路：SQLite 任务/历史表（bundled 免系统依赖）、HTTP 客户端、幂等键 Base64 入头。
+rusqlite = { version = "0.32", features = ["bundled"] }
+ureq = { version = "2", features = ["json"] }
+base64 = "0.22"
 thiserror = "2"
 ffmpeg-next = { version = "9.1.0", default-features = false, features = ["codec", "format", "software-scaling"] }
 # cuda：注册 CUDA ExecutionProvider，有 NVIDIA GPU 时走 GPU 推理。
+# 仅 Windows 编译 cuda：Linux 上 cuda feature 会强制找 CUDA Toolkit，非 GPU 机器直接编译失败。
 # default-features=false 去掉 annotate/visualize 等无关依赖；不启用 cuda-preprocess，避免 cudarc/TensorRT 重依赖。
-ultralytics-inference = { version = "0.0.68", default-features = false, features = ["cuda"] }
 imageproc = { version = "0.27", default-features = false }
 zedbar = { version = "0.7.0", default-features = false, features = ["image", "ean", "code128", "code39", "code93", "codabar", "databar", "i25"] }
+# 中文播报：sherpa-onnx 离线 TTS（模型路径由 config.json 指定），rodio 负责跨平台音频输出。
+sherpa-onnx = "2"
+rodio = "0.20"
+
+# 平台专属依赖：仅 Windows 编译 cuda feature（会强制找 CUDA Toolkit，非 GPU 机器直接编译失败）。
+[target.'cfg(windows)'.dependencies]
+ultralytics-inference = { version = "0.0.68", default-features = false, features = ["cuda"] }
+
+[target.'cfg(not(windows))'.dependencies]
+ultralytics-inference = { version = "0.0.68", default-features = false }
 
 [dev-dependencies]
 ndarray = "0.17"

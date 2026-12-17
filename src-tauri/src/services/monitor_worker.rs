@@ -12,12 +12,22 @@ use crate::data::model_pool::SharedYoloModel;
 use crate::data::monitor_types::{
     MonitorMode, MonitorRequest, MonitorStatus, centered_scan_window,
 };
+use crate::data::upload::{UploadCandidate, UploadProducer};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub type SharedMonitorStatus = Arc<RwLock<MonitorStatus>>;
+
+/// 上传投递上下文：候选事件的来源盖章（camera/rtsp 与设备名）在会话层确定，
+/// track_decode 只产出内容字段。producer 内部只 try_send，绝不阻塞本线程。
+#[derive(Clone)]
+pub struct UploadContext {
+    pub producer: UploadProducer,
+    pub source: &'static str,
+    pub device_name: Option<String>,
+}
 
 pub struct MonitorWorker {
     frame_tx: Sender<RgbFrame>,
@@ -31,6 +41,7 @@ impl MonitorWorker {
         request: MonitorRequest,
         status: SharedMonitorStatus,
         model: SharedYoloModel,
+        upload: Option<UploadContext>,
     ) -> Result<Self, String> {
         request.validate()?;
         let (frame_tx, frame_rx) = bounded::<RgbFrame>(1);
@@ -38,7 +49,9 @@ impl MonitorWorker {
         let (ready_tx, ready_rx) = bounded::<Result<(), String>>(1);
         let join = thread::Builder::new()
             .name("barcode-yolo-monitor".into())
-            .spawn(move || run_inference(request, status, model, frame_rx, stop_rx, ready_tx))
+            .spawn(move || {
+                run_inference(request, status, model, upload, frame_rx, stop_rx, ready_tx);
+            })
             .map_err(|error| format!("启动条码监听线程失败：{error}"))?;
 
         match ready_rx.recv() {
@@ -91,6 +104,7 @@ fn run_inference(
     request: MonitorRequest,
     status: SharedMonitorStatus,
     model: SharedYoloModel,
+    upload: Option<UploadContext>,
     frame_rx: Receiver<RgbFrame>,
     stop_rx: Receiver<()>,
     ready_tx: Sender<Result<(), String>>,
@@ -133,12 +147,18 @@ fn run_inference(
 
                 // 1) 逐 Track ROI 解码：解码只更新内容字段，失败不删 Track。
                 //    删除只看 YOLO 关联层面的证据：连续 miss / 连续越出识别区。
+                //    "新解码成功"冒泡为上传候选，帧末统一投递（try_send，零阻塞）。
                 let mut track_lost = false;
                 let mut tracked_count = 0usize;
+                let mut candidates: Vec<UploadCandidate> = Vec::new();
                 if !tracks.is_empty() {
                     let mut kept = Vec::with_capacity(tracks.len());
                     for mut track in tracks.drain(..) {
-                        track_decode(&mut decoder, &frame, &mut track, &mut deduplicator, now);
+                        if let Some(candidate) =
+                            track_decode(&mut decoder, &frame, &mut track, &mut deduplicator, now)
+                        {
+                            candidates.push(candidate);
+                        }
                         update_window_streak(&mut track, scan_window);
                         if lost_reason(&track).is_some() {
                             track_lost = true;
@@ -180,7 +200,7 @@ fn run_inference(
                                     let inference = started.elapsed();
                                     inference_ms = Some(inference.as_millis() as u64);
                                     scheduler.record_run(!detections.is_empty(), inference, now);
-                                    rebuild_tracks(
+                                    let rebuilt = rebuild_tracks(
                                         detections,
                                         &mut tracks,
                                         &mut next_track_id,
@@ -191,6 +211,7 @@ fn run_inference(
                                         request.confidence,
                                         now,
                                     );
+                                    candidates.extend(rebuilt);
                                 }
                                 Err(error) => {
                                     scheduler.record_run(false, started.elapsed(), now);
@@ -227,6 +248,16 @@ fn run_inference(
                     match fatal_error {
                         Some(error) => current.last_error = Some(error),
                         None => current.last_error = None,
+                    }
+                }
+
+                // 4) 投递上传候选：盖章来源后 try_send 进 Q1，立即返回——
+                //    不查库、不发网络，下游任何故障都不反压监听线程。
+                if let Some(upload) = &upload {
+                    for mut candidate in candidates {
+                        candidate.source = upload.source.to_string();
+                        candidate.device_name = upload.device_name.clone();
+                        upload.producer.emit(candidate);
                     }
                 }
             }

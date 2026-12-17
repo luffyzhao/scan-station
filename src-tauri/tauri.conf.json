@@ -15,21 +15,13 @@
       {
         "label": "main",
         "title": "视觉检测工作台 · Luffy Workstation",
-        "width": 800,
-        "height": 600,
-        "center": true,
-        "visible": false
-      },
-      {
-        "label": "splash",
-        "title": "初始化",
-        "width": 520,
-        "height": 520,
+        "width": 1000,
+        "height": 770,
         "center": true,
         "resizable": false,
         "decorations": false,
-        "alwaysOnTop": true,
-        "visible": true
+        "visible": true,
+        "backgroundColor": "#F4F4EB"
       }
     ],
     "security": {
@@ -38,25 +30,9 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["msi"],
-    "windows": {
-      "wix": {
-        "language": "zh-CN",
-        "template": "wix/main.wxs",
-        "bannerPath": "wix/images/banner.bmp",
-        "dialogImagePath": "wix/images/dialog.bmp",
-        "upgradeCode": "5B5E246B-3FF5-56D5-AEE8-F78243685D8D"
-      }
-    },
     "resources": {
       "../models/barcode-yolo.onnx": "models/barcode-yolo.onnx",
-      "../.vendor/ffmpeg/bin/avcodec-62.dll": "avcodec-62.dll",
-      "../.vendor/ffmpeg/bin/avdevice-62.dll": "avdevice-62.dll",
-      "../.vendor/ffmpeg/bin/avfilter-11.dll": "avfilter-11.dll",
-      "../.vendor/ffmpeg/bin/avformat-62.dll": "avformat-62.dll",
-      "../.vendor/ffmpeg/bin/avutil-60.dll": "avutil-60.dll",
-      "../.vendor/ffmpeg/bin/swresample-6.dll": "swresample-6.dll",
-      "../.vendor/ffmpeg/bin/swscale-9.dll": "swscale-9.dll"
+      "../models/sherpa-onnx-vits-zh-ll": "models/sherpa-onnx-vits-zh-ll"
     },
     "icon": [
       "icons/32x32.png",

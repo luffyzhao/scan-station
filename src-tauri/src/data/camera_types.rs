@@ -45,16 +45,6 @@ impl Default for CameraSource {
     }
 }
 
-impl CameraSource {
-    /// 状态栏展示用名称。RTSP 地址里的账号密码会被遮掉。
-    pub fn label(&self) -> String {
-        match self {
-            Self::Device { index } => format!("设备 {index}"),
-            Self::Rtsp { url } => format!("RTSP {}", mask_credentials(url)),
-        }
-    }
-}
-
 /// 隐藏 `rtsp://user:pass@host` 里的密码，避免出现在日志和界面状态里。
 pub(super) fn mask_credentials(url: &str) -> String {
     let Some(scheme_end) = url.find("://") else {
@@ -149,6 +139,10 @@ pub struct CameraStatus {
     pub dropped_frames: u64,
     pub output_path: Option<PathBuf>,
     pub last_error: Option<String>,
+    /// 上传链路统计快照：由 get_camera_status 轮询时从 ManagedUpload 并入。
+    /// 放 CameraStatus 顶层而非 MonitorStatus：停止监听时 monitor 整体重置，
+    /// 上传统计属于常驻上传线程，不能跟着被清掉。
+    pub upload: crate::data::upload::UploadSnapshot,
 }
 
 impl Default for CameraStatus {
@@ -165,6 +159,7 @@ impl Default for CameraStatus {
             dropped_frames: 0,
             output_path: None,
             last_error: None,
+            upload: crate::data::upload::UploadSnapshot::default(),
         }
     }
 }
@@ -272,21 +267,6 @@ mod tests {
         assert_eq!(rtsp.fps, 25);
         // 缺省宽高按默认值补齐，fps 缺省 30。
         assert_eq!((rtsp.width, rtsp.height), (640, 480));
-    }
-
-    #[test]
-    fn masks_rtsp_credentials_in_status_label() {
-        let source = CameraSource::Rtsp {
-            url: "rtsp://admin:secret@192.168.31.198:8554/live".into(),
-        };
-        assert_eq!(
-            source.label(),
-            "RTSP rtsp://admin:***@192.168.31.198:8554/live"
-        );
-        let plain = CameraSource::Rtsp {
-            url: "rtsp://192.168.31.198:8554/live".into(),
-        };
-        assert_eq!(plain.label(), "RTSP rtsp://192.168.31.198:8554/live");
     }
 
     #[test]

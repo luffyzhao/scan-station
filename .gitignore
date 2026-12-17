@@ -50,3 +50,5 @@ Thumbs.db
 *.sln
 *.sw?
 *.miora
+docs/
+generated-docs/

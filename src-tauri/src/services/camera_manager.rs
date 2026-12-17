@@ -5,6 +5,7 @@ use super::preview_stream::PreviewHub;
 use crate::data::camera_types::{CameraStatus, OpenCameraRequest, RecordingResult};
 use crate::data::model_pool::SharedYoloModel;
 use crate::data::monitor_types::{MonitorRequest, MonitorStatus};
+use crate::data::upload::UploadProducer;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use tauri::AppHandle;
@@ -86,11 +87,12 @@ impl CameraManager {
         &self,
         request: MonitorRequest,
         model: SharedYoloModel,
+        upload: Option<UploadProducer>,
     ) -> Result<MonitorStatus, String> {
         self.session
             .as_ref()
             .ok_or_else(|| "请先打开摄像头".to_string())?
-            .start_monitoring(request, model)
+            .start_monitoring(request, model, upload)
     }
 
     pub fn stop_monitoring(&self) -> Result<(), String> {

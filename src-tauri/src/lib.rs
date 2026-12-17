@@ -11,6 +11,7 @@ use data::state::ManagedInit;
 use services::camera_manager::CameraManager;
 use services::camera_manager::ManagedCamera;
 use services::preview_stream::PreviewHub;
+use services::upload_worker::ManagedUpload;
 use tauri::{Manager, WindowEvent};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -24,13 +25,21 @@ pub fn run() {
                 .or_else(|_| std::env::current_dir())?;
             let output_dir = video_dir.join("LuffyWorkstation").join("recordings");
             // 预览宽度在 config.json 里编辑（0 = 原图直出），启动时读一次，改后重启生效。
-            let preview_width = AppConfig::load(&app.handle()).preview_width;
-            let preview_hub = PreviewHub::start(preview_width)
+            let mut config = AppConfig::load(&app.handle());
+            config.normalize();
+            let preview_hub = PreviewHub::start(config.preview_width)
                 .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
             app.manage(preview_hub.clone());
             app.manage(ManagedCamera::new(CameraManager::new(output_dir, preview_hub)));
             app.manage(ManagedInit::default());
             app.manage(ManagedModelPool::default());
+            // 上传线程常驻：与监听启停无关，退出时才 drain。
+            let db_path = app
+                .path()
+                .app_config_dir()
+                .unwrap_or_else(|_| std::path::PathBuf::from("."))
+                .join("uploads.sqlite3");
+            app.manage(ManagedUpload::start(db_path, &config));
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -41,6 +50,8 @@ pub fn run() {
                 {
                     eprintln!("关闭摄像头失败：{error}");
                 }
+                // 上传线程收尾：最多等 2 秒 drain，剩余任务留在队列下次恢复。
+                window.state::<ManagedUpload>().shutdown();
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -59,7 +70,8 @@ pub fn run() {
             commands::camera::get_camera_status,
             commands::monitor::start_monitoring,
             commands::monitor::stop_monitoring,
-            commands::monitor::scan_image,
+            commands::upload::save_upload_url,
+            commands::upload::replay_dead_uploads,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

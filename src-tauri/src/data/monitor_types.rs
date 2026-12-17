@@ -196,18 +196,6 @@ pub struct MonitorStatus {
     pub yolo_skipped: u64,
 }
 
-/// 静态图片一次性扫描结果：整图 YOLO 检出 + 逐 ROI 解码的完整汇总。
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ImageScanResult {
-    /// 解码后的图片真实宽高，前端据此定位检测框叠加层。
-    pub width: u32,
-    pub height: u32,
-    /// 单次 YOLO 全图推理耗时。
-    pub inference_ms: u64,
-    pub detections: Vec<BarcodeDetection>,
-}
-
 pub fn resolve_model_path(value: &str) -> PathBuf {
     let input = Path::new(value.trim());
     if input.is_absolute() || input.is_file() {

@@ -6,7 +6,7 @@ use crate::data::config::AppConfig;
 use crate::data::model_pool::ManagedModelPool;
 use crate::data::state::ManagedInit;
 use crate::services::bootstrap::InitReport;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, State};
 
 /// 启动自检：在阻塞线程里跑完四步，并通过 init-progress 事件推送进度。
 #[tauri::command]
@@ -42,7 +42,8 @@ pub struct InitialSnapshot {
 #[tauri::command]
 pub fn get_initial_snapshot(init: State<'_, ManagedInit>) -> Result<InitialSnapshot, String> {
     Ok(InitialSnapshot {
-        config: init.config().unwrap_or_default(),
+        // 脱敏：uploadToken 绝不离开后端进程。
+        config: init.config().unwrap_or_default().redacted(),
         cameras: init.cameras(),
     })
 }
@@ -59,19 +60,11 @@ pub async fn save_rtsp_url(app: AppHandle, url: String) -> Result<(), String> {
     .await
 }
 
+/// 初始化收尾：单窗口架构下主窗口从启动即可见（初始化态由前端覆盖层展示），
+/// 这里只负责解除 `is_initialized` 门闩；失败后"跳过检查"也走这里。
 #[tauri::command]
-pub fn finish_initialization(app: AppHandle, init: State<'_, ManagedInit>) -> Result<(), String> {
-    // 失败后选择"跳过检查"也要解除主窗口的等待循环。
+pub fn finish_initialization(init: State<'_, ManagedInit>) -> Result<(), String> {
     init.mark_initialized();
-    let main = app
-        .get_webview_window("main")
-        .ok_or_else(|| "未找到主窗口".to_string())?;
-    main.show()
-        .map_err(|error| format!("显示主窗口失败：{error}"))?;
-    main.set_focus().ok();
-    if let Some(splash) = app.get_webview_window("splash") {
-        let _ = splash.close();
-    }
     Ok(())
 }
 

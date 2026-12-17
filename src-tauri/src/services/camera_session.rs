@@ -1,6 +1,6 @@
 //! 摄像头会话：信号源打开 + 采集 worker 线程（解码/预览/送编码/送监听）。
 
-use super::monitor_worker::{MonitorWorker, SharedMonitorStatus};
+use super::monitor_worker::{MonitorWorker, SharedMonitorStatus, UploadContext};
 use super::preview::publish_preview;
 use super::preview_stream::PreviewHub;
 use super::recorder::{
@@ -16,6 +16,7 @@ use crate::data::frame::SourceFrame;
 use crate::data::model_pool::SharedYoloModel;
 use crate::data::monitor_types::{MonitorRequest, MonitorStatus};
 use crate::data::rtsp::RtspSession;
+use crate::data::upload::UploadProducer;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use nokhwa::CallbackCamera;
 use nokhwa::pixel_format::RgbFormat;
@@ -36,6 +37,7 @@ enum ControlCommand {
     StartMonitoring {
         request: MonitorRequest,
         model: SharedYoloModel,
+        upload: Option<UploadContext>,
         response: Sender<Result<MonitorStatus, String>>,
     },
     StopMonitoring {
@@ -85,6 +87,8 @@ pub struct CameraSession {
     width: u32,
     height: u32,
     fps: u32,
+    /// 上传候选的来源盖章：本机采集 = "camera"，网络流 = "rtsp"。
+    upload_source: &'static str,
 }
 
 /// 按 `CameraSource` 建立信号源。本机设备只创建（不启动）采集对象，
@@ -163,6 +167,10 @@ impl CameraSession {
     ) -> Result<Self, String> {
         request.validate()?;
 
+        let upload_source = match &request.source {
+            CameraSource::Device { .. } => "camera",
+            CameraSource::Rtsp { .. } => "rtsp",
+        };
         let (frame_tx, frame_rx) = bounded::<SourceFrame>(FRAME_QUEUE_SIZE);
         let (control_tx, control_rx) = bounded::<ControlCommand>(16);
         let dropped_frames = Arc::new(AtomicU64::new(0));
@@ -255,6 +263,7 @@ impl CameraSession {
             width,
             height,
             fps,
+            upload_source,
         })
     }
 
@@ -289,12 +298,24 @@ impl CameraSession {
         &self,
         request: MonitorRequest,
         model: SharedYoloModel,
+        upload: Option<UploadProducer>,
     ) -> Result<MonitorStatus, String> {
+        // 候选事件的来源与设备名在会话层盖章；设备名取自打开时写入的状态。
+        let upload = upload.map(|producer| UploadContext {
+            producer,
+            source: self.upload_source,
+            device_name: self
+                .status
+                .read()
+                .ok()
+                .and_then(|status| status.device_name.clone()),
+        });
         let (response, result) = bounded(1);
         self.control_tx
             .send(ControlCommand::StartMonitoring {
                 request,
                 model,
+                upload,
                 response,
             })
             .map_err(|_| "摄像头处理线程已停止".to_string())?;
@@ -477,13 +498,14 @@ fn handle_control(
         ControlCommand::StartMonitoring {
             request,
             model,
+            upload,
             response,
         } => {
             if monitor.is_some() {
                 let _ = response.send(Err("条码监听已经在运行".into()));
                 return false;
             }
-            match MonitorWorker::start(request, Arc::clone(monitor_status), model) {
+            match MonitorWorker::start(request, Arc::clone(monitor_status), model, upload) {
                 Ok(worker) => {
                     *monitor = Some(worker);
                     let snapshot = monitor_status

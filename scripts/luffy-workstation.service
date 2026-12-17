@@ -1,0 +1,14 @@
+[Unit]
+Description=Luffy Workstation (视觉检测工作台)
+After=graphical-session.target
+
+[Service]
+Type=simple
+# deb 安装后可执行文件通常位于 /usr/bin；AppImage 场景请改为你的实际路径。
+ExecStart=/usr/bin/视觉检测工作台
+Restart=on-failure
+RestartSec=3
+# 音频设备、摄像头需要用户会话；不要写成 system service。
+
+[Install]
+WantedBy=default.target

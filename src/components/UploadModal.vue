@@ -1,0 +1,82 @@
+<script setup lang="ts">
+import type { UploadContext } from "../composables/useUpload";
+
+// 上传设置弹窗：地址配置（保存显式回写 config.json）+ 投递统计 + 响应 tips。
+// Token、超时、退避等高级项只手改 config.json，不在界面展示。
+const props = defineProps<{
+  open: boolean;
+  upload: UploadContext;
+}>();
+const emit = defineEmits<{ close: [] }>();
+
+const { uploadUrl, saving, savedAt, configured, tips, tipStatus, tipsVisible } = props.upload;
+const snapshot = props.upload.upload;
+</script>
+
+<template>
+  <div class="ui-modal" :class="{ 'is-open': open }" role="dialog" aria-modal="true" aria-labelledby="mupl-title" :aria-hidden="!open" @click.self="emit('close')">
+    <div class="ui-modal-panel">
+      <header class="ui-modal-head">
+        <div class="ui-modal-title"><span>02</span><h2 id="mupl-title">上传设置</h2></div>
+        <button class="ui-modal-close" type="button" aria-label="关闭上传设置" @click="emit('close')">×</button>
+      </header>
+      <div class="ui-modal-body">
+        <div class="ui-field">
+          <label for="mupl-url">上传地址</label>
+          <div class="mupl-url-row">
+            <input
+              id="mupl-url"
+              v-model.trim="uploadUrl"
+              type="text" inputmode="url"
+              placeholder="http://192.168.1.10:8080/upload（空 = 关闭上传）"
+              spellcheck="false" autocomplete="off"
+            >
+            <button class="ui-button ui-button-ghost" type="button" :disabled="saving" @click="upload.saveUploadUrl">
+              {{ saving ? "保存中…" : "保存" }}
+            </button>
+          </div>
+          <p class="ui-field-help">
+            {{ configured ? "已配置 · 条码内容将发送至该地址；更改后积压任务将发往新地址" : "未配置 · 上传功能关闭" }}
+            <template v-if="savedAt > 0"> · 已保存</template>
+          </p>
+        </div>
+
+        <div class="ui-stats mupl-stats" aria-label="上传统计">
+          <span>已上报 <strong>{{ snapshot?.uploaded ?? 0 }}</strong></span>
+          <span>失败 <strong>{{ snapshot?.failed ?? 0 }}</strong></span>
+          <span>跳过 <strong>{{ snapshot?.skipped ?? 0 }}</strong></span>
+          <span>积压 <strong>{{ snapshot?.pending ?? 0 }}</strong></span>
+          <span>死信 <strong>{{ snapshot?.dead ?? 0 }}</strong></span>
+        </div>
+        <p v-if="snapshot?.lastError" class="mupl-error" role="alert">{{ snapshot.lastError }}</p>
+
+        <div v-if="tipsVisible" class="mupl-tips" :data-status="tipStatus" role="status">
+          <i aria-hidden="true"></i>
+          <ul>
+            <li v-for="(tip, index) in tips" :key="index">{{ tip }}</li>
+          </ul>
+          <button class="mupl-tips-close" type="button" aria-label="关闭提示" @click="upload.dismissTips">×</button>
+        </div>
+
+        <p class="mupl-note">Token、超时与退避等高级项只认 config.json，不在界面展示。</p>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.mupl-url-row { display: flex; gap: var(--space-1); }
+.mupl-url-row input { flex: 1; min-width: 0; }
+.mupl-url-row .ui-button { flex-shrink: 0; min-height: var(--input-h); }
+.mupl-stats { margin-block: var(--space-2); padding-top: var(--space-2); border-top: var(--border-w) solid var(--color-line); }
+.mupl-error { margin-top: var(--space-2); padding-top: var(--space-2); border-top: 1px solid var(--color-line); color: var(--color-accent-ink); font-size: var(--text-xs); overflow-wrap: anywhere; }
+.mupl-tips { display: flex; align-items: flex-start; gap: var(--space-2); margin-top: var(--space-2); padding: var(--space-2); border: 1px solid var(--color-line); font-size: var(--text-xs); }
+.mupl-tips > i { flex-shrink: 0; width: 8px; height: 8px; margin-top: 4px; background: var(--color-primary); }
+.mupl-tips[data-status="warn"] > i { background: hsl(38 92% 44%); }
+.mupl-tips[data-status="error"] > i { background: var(--color-record); }
+.mupl-tips ul { flex: 1; margin: 0; padding: 0; list-style: none; color: var(--color-ink-2); }
+.mupl-tips li + li { margin-top: 2px; }
+.mupl-tips-close { flex-shrink: 0; border: 0; background: none; padding: 0 2px; cursor: pointer; color: var(--color-ink-3); font-size: 14px; line-height: 1; }
+.mupl-tips-close:hover { color: var(--color-ink); }
+.mupl-note { margin-top: var(--space-2); padding-top: var(--space-2); border-top: var(--border-w) solid var(--color-line); color: var(--color-ink-3); font-size: var(--text-xs); }
+</style>

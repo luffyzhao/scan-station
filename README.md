@@ -2,9 +2,19 @@
 
 Vue 3 + TypeScript + Tauri 2 桌面应用。本机摄像头或 RTSP 网络摄像头做实时预览与 H.264/MP4 录制，独立 YOLO 线程定位条码，zedbar 只解一维码。Track 管存在与位置，解码只更新内容与 ROI：成功后用 zedbar bounds 收紧，失败只放大 ROI 或请求重定位，不删 Track。
 
+## 界面截图
+
+| 主界面 | 检测记录 |
+| --- | --- |
+| ![主界面：预览 + 识别区 + 检测框叠加，左上监听 HUD、右上上传链路状态](./static/screenshots/main-live.png) | ![监听运行中，右侧检测记录抽屉按上报状态列出条码](./static/screenshots/monitor-records.png) |
+
+| 信号源 | 上传设置 |
+| --- | --- |
+| ![信号源配置：本机设备 / 网络 RTSP，采集格式与手动参数](./static/screenshots/modal-source.png) | ![上传设置：地址热更新与实时统计（已上报/失败/跳过/积压/死信）](./static/screenshots/modal-upload.png) |
+
 ## 摄像头链路
 
-![摄像头采集与分发链路](./docs/camera-pipeline.svg)
+![摄像头采集与分发链路](./static/camera-pipeline.svg)
 
 采集回调只做 `try_send`，不解码：回调跑在设备采集线程上，NV12/YUYV → RGB24 是毫秒级 CPU 活，放进去会拖慢取帧并导致设备侧丢帧。解码收敛在 worker 一处，一帧只解一次，再以 `Arc<[u8]>` 共享给三条链路；复用的 RGB 缓冲也只由 worker 独占，零分配。这样下游不必区分信号源——RTSP 帧已在读取线程解好，worker 直接透传。
 
@@ -29,7 +39,7 @@ yolo export model=your-barcode-model.pt format=onnx
 
 推理用 `ultralytics-inference`（编译期启用 `cuda` feature）：有 NVIDIA GPU 时自动走 CUDA，否则 CPU。模型在启动自检阶段预热一次并常驻缓存，监听线程直接复用。识别区固定居中，任一维超过 640 像素才裁剪（如 1920×1080 → 居中 640×640），不需要额外配置。
 
-YOLO 采用门控触发：时间冷却 + 空检出退避 + 场景变化打断 + 推理预算保护，不是固定每 N 帧全图推理。页面展示检测框、类别、置信度、坐标和耗时。
+YOLO 采用门控触发：时间冷却 + 空检出退避 + 场景变化打断 + 推理预算保护，不是固定每 N 帧全图推理。预览画面以 SVG 叠加检测框（类别、置信度、解码文本）。
 
 解码器只启用一维码制（EAN-13/8、I25、DataBar/Expanded、Codabar、Code39/93/128），QR / SQCode 关闭。静区按左右横向留白处理。每个 Track 独立解码：
 
@@ -38,9 +48,19 @@ YOLO 采用门控触发：时间冷却 + 空检出退避 + 场景变化打断 + 
 - 失败：ROI 先放大到每边 30%，再回到冷启动；连续 2 次失败只请求 YOLO 重定位
 - 一维码只横向自适应放大（1×/2×/4×，目标宽度 120px），糊帧跳过放大重试
 
-Track 的建/删只看 YOLO 关联：连续 3 次未命中或连续 3 次越出识别区才删除；解码失败只标记 `stale` 并保留旧文本，不删 Track。去重按 `Track id + 文本 + 格式`，1 秒内重复不上报。监听与录制互不影响，可独立启停，也支持对单张图片扫码（`scan_image`）。
+Track 的建/删只看 YOLO 关联：连续 3 次未命中或连续 3 次越出识别区才删除；解码失败只标记 `stale` 并保留旧文本，不删 Track。去重按 `Track id + 文本 + 格式`，1 秒内重复不上报。监听与录制互不影响，可独立启停。
 
 `ultralytics-inference` 使用 AGPL-3.0，商业部署需要评估开源义务或取得 Ultralytics 商业许可。
+
+## 条码上传
+
+解码成功可POST到业务系统。链路分两级：监听线程只做 `try_send` 进内存事件队列（默认容量 256，满则丢弃计数，绝不阻塞识别），常驻 `upload-worker` 线程串行消费——查 SQLite 历史表做持久幂等（同一文本只发一次）、POST、落库。SQLite 任务表（`app 配置目录/uploads.sqlite3`，WAL）负责崩溃恢复：中途杀进程，投递中的任务下次启动自动重置重投。
+
+- **投递语义 at-least-once**：网络/超时/5xx/429 指数退避重试（默认 3 次，含首次），HTTP 2xx 即成功——业务 `status=error` 只影响界面着色与播报，不重试；其余 4xx 直接判终态失败。重试耗尽转死信，可用 `replay_dead_uploads` 手动重放（自动生成新 `eventId`）。
+- **端到端幂等**：请求头 `Idempotency-Key: base64(条码文本)`（文本可能含 GS1 控制字符，必须编码入头），客户端重试与服务端去重都靠它。
+- **响应展示**：回包 `message` 截断 50 字用 sherpa-onnx 离线 TTS 播报（VITS 中文模型，rodio 输出，独立线程，`voiceEnabled=false` 关闭）；`data`（`Record<string,string[]>`）各数组按 key 顺序收集为 tips（最多 5 条）显示在监听面板。
+- **上传地址热更新**：监听面板的「上传地址」保存后立即生效，无需重启；已入队任务发往新地址。其余高级项（Token、超时、退避、容量等）只手改 `config.json`，重启生效。Token 走 `Authorization: Bearer`，绝不回前端、不进日志。
+- **统计**：已上报 / 失败 / 跳过 / 积压 / 死信并入 `get_camera_status` 的 `upload` 字段随状态轮询刷新，监听面板实时展示。
 
 ## 配置
 
@@ -53,8 +73,22 @@ Track 的建/删只看 YOLO 关联：连续 3 次未命中或连续 3 次越出�
 | `iou`          | —                          | NMS IoU 阈值                                                                     |
 | `rtspUrl`      | 空                          | RTSP 地址，前端唯一回写字段                                                               |
 | `previewWidth` | `1280`                     | MJPEG 预览宽度，`0` 为原图直出；启动时读取一次，改后重启生效                                            |
+| `uploadUrl`              | 空       | 上传地址，前端「上传地址」输入框回写；空 = 关闭上传，只接受 http/https                        |
+| `uploadTimeoutMs`        | `5000`   | 单次 POST 超时                                                                          |
+| `uploadMaxAttempts`      | `3`      | 最大投递次数（含首次），耗尽转死信                                                             |
+| `uploadRetryBaseMs`      | `1000`   | 指数退避基数                                                                              |
+| `uploadRetryMaxMs`       | `60000`  | 退避上限                                                                                |
+| `uploadQueueCapacity`    | `256`    | 内存事件队列容量                                                                            |
+| `uploadToken`            | 空       | Bearer Token；只手改此文件，不回前端、不进日志                                                     |
+| `uploadedMessage`        | `已上传`  | 幂等命中时的播报文案（≤50 字）                                                                  |
+| `uploadDbFailOpen`       | `true`   | DB 写失败时是否仍照常 POST；`false` 则暂停消费等 DB 恢复                                          |
+| `voiceEnabled`           | `true`   | TTS 播报开关                                                                              |
+| `ttsBackend`             | `auto`   | 播报后端：`auto`（Win→SAPI，其余→sherpa）/ `sapi` / `sherpa`；Windows 恒用 SAPI                 |
+| `ttsModelDir`            | `models/tts-zh` | 非 Windows 的 sherpa-onnx 中文 VITS 模型目录，需含 `model.onnx` / `tokens.txt` / `lexicon.txt` |
+| `ttsSid`                 | `0`      | sherpa-onnx 说话人 ID                                                                      |
+| `ttsSpeed`               | `1.0`    | 语速，收敛到 `[0.5, 2.0]`                                                                   |
 
-监听参数（模型路径/置信度/IoU）只认这个文件，前端不展示、不传参，改完重启生效。非法数值会在启动时回退默认值并回写。
+监听参数（模型路径/置信度/IoU）与上传高级项只认这个文件，前端不展示、不传参，改完重启生效；`uploadUrl` 例外，保存即热更新。非法数值会在启动时回退默认值并回写。
 
 ## 环境要求
 
@@ -73,16 +107,48 @@ powershell -ExecutionPolicy Bypass -File scripts/setup-ffmpeg.ps1
 
 构建脚本会把 FFmpeg DLL 复制到 target 目录，开发和测试无需改全局 PATH。`src-tauri/Cargo.toml` 的 build-override 优化用于避免 Windows bindgen 未优化构建脚本的栈溢出。
 
-## 启动与初始化窗口
+### Ubuntu / Debian
 
-应用先显示无边框初始化窗口（`splash`），主窗口（`main`）保持隐藏。自检分四步，通过 `init-progress` 事件推送进度：
+Linux 走同一套脚本的 `.sh` 版本，Ubuntu 24.04 及以上：
+
+```bash
+bash scripts/setup-rust.sh
+bash scripts/setup-ffmpeg.sh
+pnpm install
+pnpm tauri dev
+```
+
+- `setup-rust.sh` 安装 rustup、Tauri 2 的 webkit2gtk 等系统依赖、rodio 需要的 `libasound2-dev`，并把当前用户加入 `video` 组（**需重新登录生效**，否则打不开摄像头）。
+- `setup-ffmpeg.sh` 下载 BtbN 的 FFmpeg 8.0 linux64-gpl-shared 到 `.vendor/ffmpeg`（Ubuntu 自带的 6.1 与 `ffmpeg-next 9.1` 不兼容），并生成 `src-tauri/.cargo/config.toml`。
+- 依赖按平台切分：`cuda` feature 只在 Windows 编译，无 N 卡的 Linux 机器走 CPU；`sherpa-onnx` / `rodio` 只在非 Windows 编译。
+- 打包配置按平台自动合并：`tauri.windows.conf.json`（msi + FFmpeg DLL）、`tauri.linux.conf.json`（deb / AppImage）。
+- FFmpeg 与 libx264 为 GPL 构建，分发时需遵守对应许可证。
+
+#### Linux 中文播报模型（sherpa-onnx）
+
+非 Windows 默认用 sherpa-onnx 离线播报，需自备中文 VITS 模型。推荐 k2-fsa 官方 `vits-icefall-zh-aishell3`（Apache-2.0，约 30 MB，多说话人）：
+
+```bash
+mkdir -p models/tts-zh
+curl -fL -o /tmp/tts-zh.tar.bz2 \
+  https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-icefall-zh-aishell3.tar.bz2
+tar -xjf /tmp/tts-zh.tar.bz2 -C models/tts-zh --strip-components=1
+```
+
+该包含 `model.onnx` / `tokens.txt` / `lexicon.txt`，默认目录 `models/tts-zh` 即可直接用；换模型时改 `config.json` 的 `ttsModelDir`。模型缺失或音频设备打不开时播报静默禁用，不影响主流程。注意：引擎是 Apache-2.0，但**模型权重有各自许可证**，商用前核对所用模型的 LICENSE（部分中文模型为 CC-BY-NC 禁止商用）。
+
+## 启动与初始化
+
+单窗口架构：无边框主窗口从启动即可见，初始化阶段由前端覆盖层（`InitOverlay`）盖住界面，不开第二个窗口。自检分四步，通过 `init-progress` 事件推送进度：
 
 1. 环境与依赖：创建并检查录像目录可写，检测 FFmpeg 运行库（缺失只告警）。
 2. 资源预热：探测可用的 H.264 编码器，加载并常驻条码模型。
 3. 配置恢复：读取 `config.json`，非法数值回退默认值后回写。
-4. 设备枚举：提前枚举本机摄像头并缓存，主窗口装载时复用。
+4. 设备枚举：提前枚举本机摄像头并缓存，主界面装载时复用。
 
-自检失败会停在初始化窗口并显示错误，可重试或跳过进入主窗口；模型/设备缺失只告警，不阻塞启动。完成后关闭初始化窗口、显示并聚焦主窗口，初始化阶段会展示 AGPL-3.0 / GPL 依赖许可提示。
+自检失败会停在初始化覆盖层并显示错误，可重试或跳过进入主界面；模型/设备缺失只告警，不阻塞启动。完成后覆盖层硬切到主界面，初始化阶段会展示 AGPL-3.0 / GPL 依赖许可提示。
+
+![初始化失败：可重试或跳过检查进入主界面](./static/screenshots/init-failed.png)
 
 启动命令：
 
@@ -135,7 +201,8 @@ pnpm tauri build
 | `get_camera_status`      | 查询 `idle/capturing/recording/stopping/error` 状态及检测快照 |
 | `start_monitoring`       | 按 config.json 参数启动条码监听                               |
 | `stop_monitoring`        | 停止监听并清空检测框                                           |
-| `scan_image(image)`      | 对单张图片做条码识别                                           |
+| `save_upload_url(url)`   | 校验并回写上传地址到 config.json，热更新 worker；返回脱敏后的配置快照     |
+| `replay_dead_uploads`    | 手动重放死信任务（控制消息发给 upload-worker 串行执行）                 |
 
 事件：`init-progress`（`step/total/label/status/detail`，status 取 `running/done/warn/error`）、`init-finished`、`camera-preview`（`width/height/capturedAtMs` 等元数据，图像本体走 MJPEG 流）。
 
@@ -148,6 +215,19 @@ pnpm build
 ```
 
 单元测试不依赖真实摄像头或条码模型；合成录像测试会实际调用 ffmpeg-next 生成 MP4 并校验 H.264 流与分辨率。手动验收：启动后确认预览持续更新；录制 5–10 秒并正常停止，打开 MP4 确认时长和画面，同时观察编码帧数与丢帧统计；启动监听后确认检测框与列表一致、停止后清空，且录像画面不含检测框；最后打一次 MSI，确认安装目录名、快捷方式名称、图标与 FFmpeg DLL 均正确。
+
+## Linux 开机自启（可选）
+
+deb 安装后如需登录后自启，用项目提供的 user service 模板：
+
+```bash
+cp scripts/luffy-workstation.service ~/.config/systemd/user/
+# 按实际安装路径修改 ExecStart（AppImage 场景尤其要改）
+systemctl --user daemon-reload
+systemctl --user enable --now luffy-workstation.service
+```
+
+写 user service 而非 system service：摄像头与音频设备依赖用户图形会话。
 
 ## 当前限制
 

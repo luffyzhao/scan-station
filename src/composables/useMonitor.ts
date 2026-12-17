@@ -8,7 +8,6 @@ export function useMonitor(camera: CameraContext) {
   const { status, cameraOpen, busy, operation, errorMessage, clearError, disposed } = camera;
 
   const monitorRunning = computed(() => status.value?.monitor.running ?? false);
-  const monitorDetections = computed(() => status.value?.monitor.detections ?? []);
   const monitorStateText = computed(() => {
     if (operation.value === "monitor-start") return "正在启动…";
     if (operation.value === "monitor-stop") return "正在停止…";
@@ -30,9 +29,6 @@ export function useMonitor(camera: CameraContext) {
     const value = status.value?.monitor.lastInferenceMs;
     return value == null ? "—" : `${value.toFixed(1)} ms`;
   });
-  const detectionCount = computed(() =>
-    String(monitorDetections.value.length).padStart(2, "0"),
-  );
 
   async function startMonitoring() {
     if (busy.value || !cameraOpen.value || monitorRunning.value) return;
@@ -69,11 +65,9 @@ export function useMonitor(camera: CameraContext) {
 
   return {
     monitorRunning,
-    monitorDetections,
     monitorStateText,
     monitorModeText,
     lastInferenceText,
-    detectionCount,
     frameWidth,
     frameHeight,
     showScanWindow,
@@ -81,3 +75,5 @@ export function useMonitor(camera: CameraContext) {
     stopMonitoring,
   };
 }
+
+export type MonitorContext = ReturnType<typeof useMonitor>;

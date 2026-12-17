@@ -3,6 +3,7 @@ use super::dedup::TextDeduplicator;
 use crate::core::rectify::{RectifyInfo, RectifyOptions, rectify_with_info};
 use crate::core::tracker::{Track, track_roi};
 use crate::data::frame::RgbFrame;
+use crate::data::upload::UploadCandidate;
 use image::GrayImage;
 use image::imageops::{FilterType, resize};
 use imageproc::filter::gaussian_blur_f32;
@@ -554,16 +555,20 @@ fn map_bounds(
 /// 对单个 Track 做 ROI 解码并原地更新内容字段；与其它 Track 完全独立。
 /// 解码只负责"读出内容"，永远不影响 Track 存亡：成功写 text/format 并按
 /// bounds 收紧 ROI；失败保留 bbox 与旧文本、标记 stale，并逐级放大 ROI。
+/// 返回上传候选：仅在"新解码成功"（Ok 且 !duplicate 且 !reused）时为 Some；
+/// 失败、stale 保留旧文本、静态缓存复用、短窗去重命中都不是新事件，不上报。
+/// source/device_name 由投递方（监听线程/扫码命令）盖章，这里不知道来源。
 pub fn track_decode(
     decoder: &mut RoiDecoder,
     frame: &RgbFrame,
     track: &mut Track,
     deduplicator: &mut TextDeduplicator,
     now: Instant,
-) {
+) -> Option<UploadCandidate> {
     track.age = track.age.saturating_add(1);
     let roi = track_roi(track, frame.width, frame.height);
     let decode_started = Instant::now();
+    let mut candidate = None;
     match decoder.decode_roi_cached(frame, roi, track.id, track.detection.corners) {
         Ok((decoded, reused)) => {
             track.fail_streak = 0;
@@ -579,6 +584,20 @@ pub fn track_decode(
             // 静态缓存命中不是新识别，不重复落盘。
             if !duplicate && !reused {
                 decoder.save_debug_roi(frame, roi, track.id, &decoded, track.detection.corners);
+                candidate = Some(UploadCandidate::new(
+                    decoded.text.clone(),
+                    decoded.format.clone(),
+                    track.id,
+                    track.detection.confidence,
+                    frame.width,
+                    frame.height,
+                    [
+                        track.detection.x,
+                        track.detection.y,
+                        track.detection.width,
+                        track.detection.height,
+                    ],
+                ));
             }
             track.detection.duplicate = duplicate;
             track.detection.text = Some(decoded.text);
@@ -597,6 +616,7 @@ pub fn track_decode(
     }
     let latency = decode_started.elapsed().as_millis() as u64;
     track.detection.decode_latency_ms = Some(latency);
+    candidate
 }
 
 #[cfg(test)]

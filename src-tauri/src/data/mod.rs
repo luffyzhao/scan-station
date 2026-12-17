@@ -11,3 +11,5 @@ pub mod model_pool;
 pub mod monitor_types;
 pub mod rtsp;
 pub mod state;
+pub mod upload;
+pub mod upload_db;

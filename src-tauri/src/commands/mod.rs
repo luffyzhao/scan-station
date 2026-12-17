@@ -4,6 +4,7 @@
 pub mod camera;
 pub mod init;
 pub mod monitor;
+pub mod upload;
 
 /// 阻塞工作（设备 IO / 推理 / 磁盘）一律进阻塞线程池，不占 async 运行时。
 async fn run_blocking<T, F>(task: F) -> Result<T, String>

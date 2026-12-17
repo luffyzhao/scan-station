@@ -5,10 +5,12 @@ use super::roi_decoder::{RoiDecoder, track_decode};
 use crate::core::tracker::{DROP_MISS_STREAK, Track, intersection_over_union};
 use crate::data::frame::RgbFrame;
 use crate::data::monitor_types::BarcodeDetection;
+use crate::data::upload::UploadCandidate;
 use std::collections::HashMap;
 use std::time::Instant;
 
 /// YOLO 检出帧后重建 Track 集合：命中更新、未命中高置信新建、旧 Track 累计 miss。
+/// 返回本轮冷启动解码产生的上传候选（冒泡给监听线程投递）。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rebuild_tracks(
     detections: Vec<BarcodeDetection>,
@@ -20,11 +22,12 @@ pub(super) fn rebuild_tracks(
     follow_confidence: f32,
     new_confidence: f32,
     now: Instant,
-) {
+) -> Vec<UploadCandidate> {
     let associated = associate_detections(detections, tracks, follow_confidence, new_confidence);
     let mut previous: HashMap<u64, Track> =
         tracks.drain(..).map(|track| (track.id, track)).collect();
     let mut rebuilt = Vec::with_capacity(associated.len() + previous.len());
+    let mut candidates = Vec::new();
     for (detection, track_id) in associated {
         let mut track = match track_id.and_then(|id| previous.remove(&id)) {
             Some(mut track) => {
@@ -49,7 +52,9 @@ pub(super) fn rebuild_tracks(
             }
         };
         // YOLO 检出帧同步做一次冷启动 ROI 解码，刷新文本并收紧 bounds。
-        track_decode(decoder, frame, &mut track, deduplicator, now);
+        if let Some(candidate) = track_decode(decoder, frame, &mut track, deduplicator, now) {
+            candidates.push(candidate);
+        }
         rebuilt.push(track);
     }
     // 本轮未命中的旧 Track：累计 miss，连续未命中才删除，避免单次漏检误杀。
@@ -60,6 +65,7 @@ pub(super) fn rebuild_tracks(
         }
     }
     *tracks = rebuilt;
+    candidates
 }
 
 /// 新检测框与现有 Track 关联匹配的 IOU 阈值（严格大于）。

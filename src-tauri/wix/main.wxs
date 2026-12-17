@@ -25,8 +25,10 @@
     安装路径不含中文，规避个别运行库对非 ASCII 路径的兼容问题。
   - 开机自启：HKCU\...\CurrentVersion\Run 写 exe 绝对路径（AutoStart 组件），
     卸载时随组件自动移除。
-  - 桌面快捷方式：官方模板自带（ApplicationShortcutDesktop），首次安装创建、
-    升级时按"用户仍保留才重建"处理。
+  - 桌面快捷方式与开机自启由用户在安装界面勾选（ShortcutsDlg，默认全勾选），
+    取消勾选则对应组件不安装；静默/被动安装按默认全装。
+  - 完成页"启动应用"复选框文案直接写中文（绕开 loc.LaunchApp，
+    productName 为英文时会拼出中英混杂文案），默认勾选。
 -->
 
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
@@ -100,6 +102,11 @@
           <RegistrySearch Id="PrevInstallDirWithName" Root="HKCU" Key="Software\\{{manufacturer}}\\{{product_name}}" Name="InstallDir" Type="raw" />
         </Property>
 
+        <!-- 附加任务勾选状态：CheckBox 选中时把属性置 1，取消选中则删除该属性。
+             此处给默认值 1 = 对话框里默认勾选；静默/被动安装不弹 UI，默认全装。 -->
+        <Property Id="INSTALLDESKTOPSHORTCUT" Value="1" />
+        <Property Id="ENABLEAUTOSTART" Value="1" />
+
         <!-- launch app checkbox -->
         <!-- Only re-create the desktop shortcut during a major upgrade if the user still has it -->
         <Property Id="DESKTOPSHORTCUTEXISTS" Secure="yes">
@@ -108,7 +115,9 @@
             </DirectorySearch>
         </Property>
 
-        <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="!(loc.LaunchApp)" />
+        <!-- 完成页"启动应用"复选框：不用 loc.LaunchApp（productName 是英文，
+             会拼出"启动 luffy-workstation"），直接写中文文案；默认勾选。 -->
+        <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="安装完成，启动「视觉检测工作台」（&amp;L）" />
         <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1"/>
         <CustomAction Id="LaunchApplication" Impersonate="yes" FileKey="Path" ExeCommand="[LAUNCHAPPARGS]" Return="asyncNoWait" />
 
@@ -131,6 +140,33 @@
                      Value="WelcomeDlg"
                      Order="2">1</Publish>
             {{/unless}}
+
+            <!-- 在 InstallDirDlg 与 VerifyReadyDlg 之间插入"选择附加任务"对话框：
+                 同一 Control Event 多条 Publish 时 Order 大者生效，借此覆盖
+                 WixUI_InstallDir 自带的 InstallDirDlg→VerifyReadyDlg 直连。 -->
+            <Dialog Id="ShortcutsDlg" X="50" Y="50" Width="370" Height="270" Title="选择附加任务">
+                <Control Id="ShortcutsBannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+                <Control Id="ShortcutsBannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+                <Control Id="ShortcutsBottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+                <Control Id="ShortcutsTitle" Type="Text" X="15" Y="6" Width="300" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}选择附加任务" />
+                <Control Id="ShortcutsDescription" Type="Text" X="25" Y="23" Width="320" Height="15" Transparent="yes" NoPrefix="yes" Text="勾选需要的附加内容（可随时手动移除）：" />
+                <Control Id="DesktopShortcutCheckBox" Type="CheckBox" X="25" Y="60" Width="320" Height="17"
+                         Property="INSTALLDESKTOPSHORTCUT" CheckBoxValue="1" Text="创建桌面快捷方式(&amp;D)" />
+                <Control Id="AutoStartCheckBox" Type="CheckBox" X="25" Y="81" Width="320" Height="17"
+                         Property="ENABLEAUTOSTART" CheckBoxValue="1" Text="登录 Windows 后自动启动(&amp;A)" />
+                <Control Id="ShortcutsBack" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="上一步(&amp;B)">
+                    <Publish Event="NewDialog" Value="InstallDirDlg">1</Publish>
+                </Control>
+                <Control Id="ShortcutsNext" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="下一步(&amp;N)">
+                    <Publish Event="NewDialog" Value="VerifyReadyDlg">1</Publish>
+                </Control>
+                <Control Id="ShortcutsCancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="取消">
+                    <Publish Event="SpawnDialog" Value="CancelDlg">1</Publish>
+                </Control>
+            </Dialog>
+            <!-- 覆盖官方 UI 的直连跳转（官方 Order 到 4 为止，取 5 胜出） -->
+            <Publish Dialog="InstallDirDlg" Control="Next" Event="NewDialog" Value="ShortcutsDlg" Order="5">WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1"</Publish>
+            <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="ShortcutsDlg" Order="2">NOT Installed</Publish>
         </UI>
 
         <UIRef Id="WixUI_InstallDir" />
@@ -138,7 +174,8 @@
         <Directory Id="TARGETDIR" Name="SourceDir">
             <Directory Id="DesktopFolder" Name="Desktop">
                 <Component Id="ApplicationShortcutDesktop" Guid="*">
-                    <Condition>NOT WIX_UPGRADE_DETECTED OR DESKTOPSHORTCUTEXISTS</Condition>
+                    <!-- 升级时按"用户仍保留才重建"；用户取消勾选则不安装 -->
+                    <Condition><![CDATA[(NOT WIX_UPGRADE_DETECTED OR DESKTOPSHORTCUTEXISTS) AND INSTALLDESKTOPSHORTCUT]]></Condition>
                     <Shortcut Id="ApplicationDesktopShortcut" Name="{{product_name}}" Description="Runs {{product_name}}" Target="[!Path]" WorkingDirectory="INSTALLDIR" />
                     <RemoveFolder Id="DesktopFolder" On="uninstall" />
                     <RegistryValue Root="HKCU" Key="Software\\{{manufacturer}}\\{{product_name}}" Name="Desktop Shortcut" Type="integer" Value="1" KeyPath="yes" />
@@ -185,8 +222,9 @@
                 {{/each~}}
             </Component>
             <!-- 开机自启：登录后启动 exe。[!Path] 在安装期解析为 exe 绝对路径，
-                 卸载时随组件移除该注册表值。 -->
+                 卸载时随组件移除该注册表值；用户取消勾选则组件不安装。 -->
             <Component Id="AutoStart" Guid="*" Win64="$(var.Win64)">
+                <Condition>ENABLEAUTOSTART</Condition>
                 <RegistryValue Root="HKCU"
                                Key="Software\Microsoft\Windows\CurrentVersion\Run"
                                Name="{{product_name}}"

@@ -177,7 +177,7 @@ pnpm tauri dev
 pnpm tauri build
 ```
 
-`bundle.targets` 固定为 `msi`。安装界面使用自定义 WiX 模板 `src-tauri/wix/main.wxs`，配 `wix/images/banner.bmp` 和 `dialog.bmp`；语言 `zh-CN`，可执行文件名为中文「视觉检测工作台.exe」，安装目录固定英文 `Luffy Workstation`（路径不含中文，规避运行库兼容问题）；桌面快捷方式与开始菜单条目用产品名，首次安装自动创建桌面快捷方式；同时写入 HKCU `Run` 注册表项实现登录后开机自启，卸载时自动移除。图标取 `bundle.icon` 中的 `icon.ico`。升级码固定，升级安装不会重复创建条目。
+`bundle.targets` 固定为 `msi`。安装界面使用自定义 WiX 模板 `src-tauri/wix/main.wxs`，配 `wix/images/banner.bmp` 和 `dialog.bmp`；语言 `zh-CN`，可执行文件名为中文「视觉检测工作台.exe」，安装目录固定英文 `Luffy Workstation`（路径不含中文，规避运行库兼容问题）；桌面快捷方式与开始菜单条目用产品名。安装流程含「选择附加任务」页：**桌面快捷方式**与**登录后开机自启**（HKCU `Run` 键）由用户勾选决定，默认全勾选，取消则对应组件不安装；静默/被动安装按默认全装，卸载时自动移除。完成页保留「安装完成，启动『视觉检测工作台』」复选框（中文文案、默认勾选）。图标取 `bundle.icon` 中的 `icon.ico`。升级码固定，升级安装不会重复创建条目。
 
 `bundle.resources` 映射：
 

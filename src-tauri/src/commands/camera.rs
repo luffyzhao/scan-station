@@ -1,8 +1,10 @@
-//! 摄像头与录制命令。
+//! 摄像头与录制命令：所有生命周期操作按 channelId 路由。
 
 use super::run_blocking;
 use crate::data::camera_device::list_cameras as enumerate_cameras;
-use crate::data::camera_types::{CameraDevice, CameraStatus, OpenCameraRequest, RecordingResult};
+use crate::data::camera_types::{
+    CameraDevice, CameraStatus, OpenCameraRequest, RecordingResult, WorkbenchStatus,
+};
 use crate::services::camera_manager::ManagedCamera;
 use crate::services::preview_stream::PreviewHub;
 use crate::services::upload_worker::ManagedUpload;
@@ -13,79 +15,64 @@ pub async fn list_cameras() -> Result<Vec<CameraDevice>, String> {
     run_blocking(enumerate_cameras).await
 }
 
-/// 预览图像的 MJPEG 流地址：前端 `<img>` 直连，元数据走 `camera-preview` 事件。
 #[tauri::command]
-pub fn get_preview_stream_url(hub: State<'_, PreviewHub>) -> String {
-    hub.url()
+pub fn get_preview_stream_url(
+    hub: State<'_, PreviewHub>,
+    channel_id: String,
+) -> Result<String, String> {
+    hub.url(&channel_id)
 }
 
 #[tauri::command]
 pub async fn open_camera(
     app: AppHandle,
     manager: State<'_, ManagedCamera>,
+    channel_id: String,
     request: OpenCameraRequest,
 ) -> Result<CameraStatus, String> {
     let manager = manager.0.clone();
-    run_blocking(move || {
-        let mut manager = manager
-            .lock()
-            .map_err(|_| "摄像头状态锁已损坏".to_string())?;
-        manager.open(app, request)
-    })
-    .await
+    run_blocking(move || manager.open(app, &channel_id, request)).await
 }
 
 #[tauri::command]
-pub async fn close_camera(manager: State<'_, ManagedCamera>) -> Result<(), String> {
+pub async fn close_camera(
+    manager: State<'_, ManagedCamera>,
+    channel_id: String,
+) -> Result<(), String> {
     let manager = manager.0.clone();
-    run_blocking(move || {
-        let mut manager = manager
-            .lock()
-            .map_err(|_| "摄像头状态锁已损坏".to_string())?;
-        manager.close()
-    })
-    .await
+    run_blocking(move || manager.close(&channel_id)).await
 }
 
 #[tauri::command]
-pub async fn start_recording(manager: State<'_, ManagedCamera>) -> Result<RecordingResult, String> {
+pub async fn start_recording(
+    manager: State<'_, ManagedCamera>,
+    channel_id: String,
+) -> Result<RecordingResult, String> {
     let manager = manager.0.clone();
-    run_blocking(move || {
-        let manager = manager
-            .lock()
-            .map_err(|_| "摄像头状态锁已损坏".to_string())?;
-        manager.start_recording()
-    })
-    .await
+    run_blocking(move || manager.start_recording(&channel_id)).await
 }
 
 #[tauri::command]
-pub async fn stop_recording(manager: State<'_, ManagedCamera>) -> Result<RecordingResult, String> {
+pub async fn stop_recording(
+    manager: State<'_, ManagedCamera>,
+    channel_id: String,
+) -> Result<RecordingResult, String> {
     let manager = manager.0.clone();
-    run_blocking(move || {
-        let manager = manager
-            .lock()
-            .map_err(|_| "摄像头状态锁已损坏".to_string())?;
-        manager.stop_recording()
-    })
-    .await
+    run_blocking(move || manager.stop_recording(&channel_id)).await
 }
 
 #[tauri::command]
-pub async fn get_camera_status(
+pub async fn get_workbench_status(
     manager: State<'_, ManagedCamera>,
     upload: State<'_, ManagedUpload>,
-) -> Result<CameraStatus, String> {
+) -> Result<WorkbenchStatus, String> {
     let manager = manager.0.clone();
     let snapshot = upload.snapshot();
     run_blocking(move || {
-        let manager = manager
-            .lock()
-            .map_err(|_| "摄像头状态锁已损坏".to_string())?;
-        let mut status = manager.status();
-        // 上传统计在轮询出口并入：属于常驻上传线程，不随摄像头/监听会话重置。
-        status.upload = snapshot;
-        Ok(status)
+        Ok(WorkbenchStatus {
+            channels: manager.statuses(),
+            upload: snapshot,
+        })
     })
     .await
 }

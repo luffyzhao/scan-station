@@ -14,12 +14,14 @@ use tauri::{AppHandle, Emitter};
 pub(super) fn publish_preview(
     hub: &PreviewHub,
     app: &AppHandle,
+    channel_id: &str,
     rgb: &[u8],
     width: u32,
     height: u32,
 ) {
-    hub.publish(Arc::from(rgb), width, height);
+    hub.publish(channel_id, Arc::from(rgb), width, height);
     let event = PreviewEvent {
+        channel_id: channel_id.to_string(),
         width,
         height,
         captured_at_ms: now_millis().unwrap_or_default(),

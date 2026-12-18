@@ -28,6 +28,9 @@ export function useRecords(camera: CameraContext) {
 
   watch(camera.detections, (detections) => {
     const now = Date.now();
+    for (const [text, timestamp] of recentText) {
+      if (now - timestamp >= DEDUPE_MS) recentText.delete(text);
+    }
     for (const det of detections) {
       // duplicate/stale 是跟踪保留帧，不产生新记录。
       if (det.duplicate || det.stale) continue;

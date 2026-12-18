@@ -1,62 +1,50 @@
 <script setup lang="ts">
+import { ref } from "vue";
 import type { DetectionRecord, UploadSnapshot } from "../types";
+import { useDialogFocus } from "../composables/useDialogFocus";
 
-// 检测记录抽屉：从右缘滑出覆盖预览，会话内记录（前端 3s 去重累积）。
-// 记录本身不带逐条上传状态，汇总行显示上传链路全局统计。
-defineProps<{
+const props = defineProps<{
   open: boolean;
   records: DetectionRecord[];
   upload?: UploadSnapshot;
 }>();
 const emit = defineEmits<{ close: [] }>();
+const root = ref<HTMLElement | null>(null);
+useDialogFocus(() => props.open, root, () => emit("close"));
 </script>
 
 <template>
-  <aside class="drawer-root" :class="{ 'is-open': open }" role="dialog" aria-modal="true" aria-labelledby="drawer-title" :aria-hidden="!open">
-    <header class="drawer-head">
-      <div class="drawer-title"><span>03</span><h2 id="drawer-title">检测记录</h2><b>{{ records.length }}</b></div>
-      <button class="ui-modal-close" type="button" aria-label="关闭检测记录" @click="emit('close')">×</button>
-    </header>
-
-    <div class="drawer-summary">
-      <span>已上报 <strong>{{ upload?.uploaded ?? 0 }}</strong></span>
-      <span>积压 <strong>{{ upload?.pending ?? 0 }}</strong></span>
-      <span>失败 <strong>{{ upload?.failed ?? 0 }}</strong></span>
-    </div>
-
-    <ul v-if="records.length" class="drawer-list">
-      <li v-for="record in records" :key="record.id" class="drawer-item">
-        <div class="drawer-item-main">
-          <code>{{ record.text ?? "—" }}</code>
-          <span class="drawer-badge" :class="record.ok ? 'is-ok' : 'is-fail'">{{ record.ok ? "已识别" : "解码失败" }}</span>
-        </div>
-        <div class="drawer-item-meta">
-          <span>{{ record.format ?? "条码" }}</span>
-          <span>置信 {{ record.confidence.toFixed(2) }}</span>
-          <time>{{ record.time }}</time>
-        </div>
-        <p v-if="record.error" class="drawer-item-error">{{ record.error }}</p>
-      </li>
-    </ul>
-    <div v-else class="drawer-empty">暂无检测记录 · 启动监听后识别结果将出现在这里</div>
-
-    <footer class="drawer-foot">
-      <span>去重窗口 3s · 仅本会话</span>
-      <span>最新在前</span>
-    </footer>
-  </aside>
+  <div class="drawer-layer" :class="{ 'is-open': open }" :inert="!open">
+    <div class="drawer-backdrop" aria-hidden="true" @click="emit('close')"></div>
+    <aside ref="root" class="drawer-root" :class="{ 'is-open': open }" role="dialog" aria-modal="true" aria-labelledby="drawer-title" :aria-hidden="!open">
+      <header class="drawer-head">
+        <div class="drawer-title"><span>03</span><h2 id="drawer-title">检测记录</h2><b>{{ records.length }}</b></div>
+        <button class="ui-modal-close" data-autofocus type="button" aria-label="关闭检测记录" @click="emit('close')">×</button>
+      </header>
+      <div class="drawer-summary">
+        <span>已上报 <strong>{{ upload?.uploaded ?? 0 }}</strong></span>
+        <span>积压 <strong>{{ upload?.pending ?? 0 }}</strong></span>
+        <span>失败 <strong>{{ upload?.failed ?? 0 }}</strong></span>
+      </div>
+      <ul v-if="records.length" class="drawer-list">
+        <li v-for="record in records" :key="record.id" class="drawer-item">
+          <div class="drawer-item-main"><code>{{ record.text ?? "—" }}</code><span class="drawer-badge" :class="record.ok ? 'is-ok' : 'is-fail'">{{ record.ok ? "已识别" : "解码失败" }}</span></div>
+          <div class="drawer-item-meta"><span>{{ record.format ?? "条码" }}</span><span>置信 {{ record.confidence.toFixed(2) }}</span><time>{{ record.time }}</time></div>
+          <p v-if="record.error" class="drawer-item-error">{{ record.error }}</p>
+        </li>
+      </ul>
+      <div v-else class="drawer-empty">暂无检测记录 · 启动监听后识别结果将出现在这里</div>
+      <footer class="drawer-foot"><span>去重窗口 3s · 仅本会话</span><span>最新在前</span></footer>
+    </aside>
+  </div>
 </template>
 
 <style scoped>
-.drawer-root {
-  position: fixed; top: 0; right: 0; bottom: 0; z-index: 70;
-  width: 400px; max-width: 92vw;
-  display: flex; flex-direction: column;
-  border-left: var(--border-w) solid var(--color-ink);
-  background: var(--color-surface);
-  transform: translateX(100%); transition: transform 240ms cubic-bezier(0.16,1,0.3,1);
-}
-.drawer-root.is-open { transform: translateX(0); }
+.drawer-layer { position: absolute; inset: 0; z-index: 70; overflow: hidden; pointer-events: none; }
+.drawer-layer.is-open { pointer-events: auto; }
+.drawer-backdrop { position: absolute; inset: 0; background: transparent; }
+.drawer-root { position: absolute; top: 0; right: 0; bottom: 0; width: 400px; max-width: 92%; display: flex; flex-direction: column; visibility: hidden; border-left: var(--border-w) solid var(--color-ink); background: var(--color-surface); transform: translateX(100%); transition: transform 240ms cubic-bezier(0.16,1,0.3,1), visibility 0s linear 240ms; }
+.drawer-root.is-open { visibility: visible; transform: translateX(0); transition: transform 240ms cubic-bezier(0.16,1,0.3,1), visibility 0s; }
 .drawer-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: var(--space-2h); min-height: 52px; padding-inline: var(--space-3); border-bottom: var(--border-w) solid var(--color-line); }
 .drawer-title { display: flex; align-items: center; gap: var(--space-2); }
 .drawer-title > span { color: var(--color-ink-3); font: 500 var(--text-xs)/1 var(--font-mono); }

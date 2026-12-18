@@ -1,13 +1,17 @@
 //! 用户配置：持久化到 app config 目录下的 config.json。
 //! 监听参数（modelPath/confidence/iou）与 previewWidth 只在这里编辑，前端不展示、不传参；
-//! 前端唯一回写的字段是 rtspUrl。
+//! 前端可分别回写 A/B 的 RTSP 地址与全局上传地址。
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 
 use super::monitor_types::{default_confidence, default_iou, default_model_path};
+
+static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// 用户配置，持久化到 app config 目录下的 config.json。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -19,8 +23,16 @@ pub struct AppConfig {
     pub confidence: f32,
     #[serde(default = "default_iou")]
     pub iou: f32,
+    /// 各通道最近使用的 RTSP 地址，key 为稳定 channelId。
     #[serde(default)]
-    pub rtsp_url: String,
+    pub rtsp_urls: HashMap<String, String>,
+    /// 仅用于读取旧版配置；迁移后不再序列化这些字段。
+    #[serde(default, rename = "rtspUrl", skip_serializing)]
+    legacy_rtsp_url: Option<String>,
+    #[serde(default, rename = "rtspUrlA", skip_serializing)]
+    legacy_rtsp_url_a: Option<String>,
+    #[serde(default, rename = "rtspUrlB", skip_serializing)]
+    legacy_rtsp_url_b: Option<String>,
     /// MJPEG 预览的目标宽度：0 表示不缩放（原图直出），否则等比缩到该宽度。
     #[serde(default = "default_preview_width")]
     pub preview_width: u32,
@@ -109,7 +121,10 @@ impl Default for AppConfig {
             model_path: default_model_path(),
             confidence: default_confidence(),
             iou: default_iou(),
-            rtsp_url: String::new(),
+            rtsp_urls: HashMap::new(),
+            legacy_rtsp_url: None,
+            legacy_rtsp_url_a: None,
+            legacy_rtsp_url_b: None,
             preview_width: default_preview_width(),
             upload_url: String::new(),
             upload_timeout_ms: default_upload_timeout_ms(),
@@ -142,10 +157,33 @@ impl AppConfig {
         let Ok(text) = fs::read_to_string(&path) else {
             return Self::default();
         };
-        serde_json::from_str(&text).unwrap_or_default()
+        let mut config: Self = serde_json::from_str(&text).unwrap_or_default();
+        config.migrate_legacy_rtsp();
+        config
     }
 
     pub fn save(&self, app: &AppHandle) -> Result<(), String> {
+        let _guard = CONFIG_WRITE_LOCK
+            .lock()
+            .map_err(|_| "配置写入锁已损坏".to_string())?;
+        self.save_unlocked(app)
+    }
+
+    /// 在同一进程内串行执行读取、修改和保存，避免不同设置命令互相覆盖。
+    pub fn update<F>(app: &AppHandle, update: F) -> Result<Self, String>
+    where
+        F: FnOnce(&mut Self) -> Result<(), String>,
+    {
+        let _guard = CONFIG_WRITE_LOCK
+            .lock()
+            .map_err(|_| "配置写入锁已损坏".to_string())?;
+        let mut config = Self::load(app);
+        update(&mut config)?;
+        config.save_unlocked(app)?;
+        Ok(config)
+    }
+
+    fn save_unlocked(&self, app: &AppHandle) -> Result<(), String> {
         let path = Self::path(app);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| format!("创建配置目录失败：{error}"))?;
@@ -155,9 +193,28 @@ impl AppConfig {
         fs::write(&path, text).map_err(|error| format!("写入配置失败：{error}"))
     }
 
+    /// 把单通道 rtspUrl 和过渡版 rtspUrlA/B 收敛到通道映射。
+    fn migrate_legacy_rtsp(&mut self) -> bool {
+        let mut changed = false;
+        for (channel_id, legacy) in [
+            ("a", self.legacy_rtsp_url_a.take()),
+            ("b", self.legacy_rtsp_url_b.take()),
+            ("a", self.legacy_rtsp_url.take()),
+        ] {
+            let Some(legacy) = legacy else {
+                continue;
+            };
+            if !self.rtsp_urls.contains_key(channel_id) {
+                self.rtsp_urls.insert(channel_id.to_string(), legacy);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// 把越界的数值字段收敛回默认值，返回是否发生过修正。
     pub fn normalize(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.migrate_legacy_rtsp();
         if self.model_path.trim().is_empty() {
             self.model_path = default_model_path();
             changed = true;
@@ -212,5 +269,56 @@ impl AppConfig {
     pub fn redacted(mut self) -> Self {
         self.upload_token.clear();
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_legacy_rtsp_fields_into_channel_map() {
+        let mut config: AppConfig = serde_json::from_str(
+            r#"{"rtspUrl":"rtsp://old-a/live","rtspUrlB":"rtsp://old-b/live"}"#,
+        )
+        .unwrap();
+        assert!(config.normalize());
+        assert_eq!(config.rtsp_urls.get("a").unwrap(), "rtsp://old-a/live");
+        assert_eq!(config.rtsp_urls.get("b").unwrap(), "rtsp://old-b/live");
+        let serialized = serde_json::to_value(config).unwrap();
+        assert!(serialized.get("rtspUrl").is_none());
+        assert!(serialized.get("rtspUrlA").is_none());
+        assert!(serialized.get("rtspUrlB").is_none());
+        assert!(serialized["rtspUrls"].is_object());
+    }
+
+    #[test]
+    fn newer_rtsp_fields_take_precedence_during_migration() {
+        let mut transitional: AppConfig = serde_json::from_str(
+            r#"{"rtspUrl":"rtsp://oldest/live","rtspUrlA":"rtsp://transitional/live"}"#,
+        )
+        .unwrap();
+        transitional.normalize();
+        assert_eq!(
+            transitional.rtsp_urls.get("a").unwrap(),
+            "rtsp://transitional/live"
+        );
+
+        let mut current: AppConfig = serde_json::from_str(
+            r#"{"rtspUrls":{"a":"rtsp://current/live"},"rtspUrlA":"rtsp://transitional/live"}"#,
+        )
+        .unwrap();
+        current.normalize();
+        assert_eq!(current.rtsp_urls.get("a").unwrap(), "rtsp://current/live");
+    }
+
+    #[test]
+    fn channel_map_accepts_additional_recorders() {
+        let mut config = AppConfig::default();
+        config
+            .rtsp_urls
+            .insert("record-c".into(), "rtsp://camera-c/live".into());
+        let value = serde_json::to_value(config).unwrap();
+        assert_eq!(value["rtspUrls"]["record-c"], "rtsp://camera-c/live");
     }
 }

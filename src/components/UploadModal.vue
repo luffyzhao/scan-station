@@ -1,20 +1,24 @@
 <script setup lang="ts">
+import { ref, watch } from "vue";
 import type { UploadContext } from "../composables/useUpload";
+import { useDialogFocus } from "../composables/useDialogFocus";
 
-// 上传设置弹窗：地址配置（保存显式回写 config.json）+ 投递统计 + 响应 tips。
-// Token、超时、退避等高级项只手改 config.json，不在界面展示。
-const props = defineProps<{
-  open: boolean;
-  upload: UploadContext;
-}>();
+const props = defineProps<{ open: boolean; upload: UploadContext }>();
 const emit = defineEmits<{ close: [] }>();
-
-const { uploadUrl, saving, savedAt, configured, tips, tipStatus, tipsVisible } = props.upload;
+const root = ref<HTMLElement | null>(null);
+useDialogFocus(() => props.open, root, () => emit("close"));
+const { uploadUrl, saving, savedAt, saveError, dirty, configured, tips, tipStatus, tipsVisible } = props.upload;
 const snapshot = props.upload.upload;
+watch(
+  () => props.open,
+  (open) => {
+    if (open) props.upload.resetDraft();
+  },
+);
 </script>
 
 <template>
-  <div class="ui-modal" :class="{ 'is-open': open }" role="dialog" aria-modal="true" aria-labelledby="mupl-title" :aria-hidden="!open" @click.self="emit('close')">
+  <div ref="root" class="ui-modal" :class="{ 'is-open': open }" role="dialog" aria-modal="true" aria-labelledby="mupl-title" :aria-hidden="!open" :inert="!open" @click.self="emit('close')">
     <div class="ui-modal-panel">
       <header class="ui-modal-head">
         <div class="ui-modal-title"><span>02</span><h2 id="mupl-title">上传设置</h2></div>
@@ -24,40 +28,30 @@ const snapshot = props.upload.upload;
         <div class="ui-field">
           <label for="mupl-url">上传地址</label>
           <div class="mupl-url-row">
-            <input
-              id="mupl-url"
-              v-model.trim="uploadUrl"
-              type="text" inputmode="url"
-              placeholder="http://192.168.1.10:8080/upload（空 = 关闭上传）"
-              spellcheck="false" autocomplete="off"
-            >
-            <button class="ui-button ui-button-ghost" type="button" :disabled="saving" @click="upload.saveUploadUrl">
-              {{ saving ? "保存中…" : "保存" }}
-            </button>
+            <input id="mupl-url" v-model.trim="uploadUrl" data-autofocus type="text" inputmode="url" placeholder="http://192.168.1.10:8080/upload（空 = 关闭上传）" spellcheck="false" autocomplete="off">
+            <button class="ui-button ui-button-ghost" type="button" :disabled="saving" @click="upload.saveUploadUrl">{{ saving ? "保存中…" : "保存" }}</button>
           </div>
-          <p class="ui-field-help">
-            {{ configured ? "已配置 · 条码内容将发送至该地址；更改后积压任务将发往新地址" : "未配置 · 上传功能关闭" }}
-            <template v-if="savedAt > 0"> · 已保存</template>
+          <p class="ui-field-help" :class="{ 'is-warning': saveError }">
+            <template v-if="saveError">{{ saveError }}</template>
+            <template v-else-if="dirty">有未保存更改</template>
+            <template v-else>{{ configured ? "已配置 · 条码内容将发送至该地址；更改后积压任务将发往新地址" : "未配置 · 上传功能关闭" }}<template v-if="savedAt > 0"> · 已保存</template></template>
           </p>
         </div>
 
         <div class="ui-stats mupl-stats" aria-label="上传统计">
-          <span>已上报 <strong>{{ snapshot?.uploaded ?? 0 }}</strong></span>
-          <span>失败 <strong>{{ snapshot?.failed ?? 0 }}</strong></span>
-          <span>跳过 <strong>{{ snapshot?.skipped ?? 0 }}</strong></span>
-          <span>积压 <strong>{{ snapshot?.pending ?? 0 }}</strong></span>
-          <span>死信 <strong>{{ snapshot?.dead ?? 0 }}</strong></span>
+          <span>已上报 <strong>{{ snapshot.uploaded }}</strong></span>
+          <span>失败 <strong>{{ snapshot.failed }}</strong></span>
+          <span>跳过 <strong>{{ snapshot.skipped }}</strong></span>
+          <span>积压 <strong>{{ snapshot.pending }}</strong></span>
+          <span>死信 <strong>{{ snapshot.dead }}</strong></span>
         </div>
-        <p v-if="snapshot?.lastError" class="mupl-error" role="alert">{{ snapshot.lastError }}</p>
+        <p v-if="snapshot.lastError" class="mupl-error" role="alert">{{ snapshot.lastError }}</p>
 
         <div v-if="tipsVisible" class="mupl-tips" :data-status="tipStatus" role="status">
           <i aria-hidden="true"></i>
-          <ul>
-            <li v-for="(tip, index) in tips" :key="index">{{ tip }}</li>
-          </ul>
+          <ul><li v-for="(tip, index) in tips" :key="index">{{ tip }}</li></ul>
           <button class="mupl-tips-close" type="button" aria-label="关闭提示" @click="upload.dismissTips">×</button>
         </div>
-
         <p class="mupl-note">Token、超时与退避等高级项只认 config.json，不在界面展示。</p>
       </div>
     </div>

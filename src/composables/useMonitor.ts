@@ -1,64 +1,66 @@
 import { computed } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import type { MonitorStatus } from "../types";
-import type { CameraContext } from "./useCamera";
+import { emptyMonitorStatus, errorText, type CameraChannelContext } from "./useCamera";
 
-/** 条码监听：启动/停止与统计文本。模型参数（路径/置信度/IoU）由后端从 config.json 读取，前端不展示。识别区由后端固定为居中 640×640。 */
-export function useMonitor(camera: CameraContext) {
+/** 监听 composable 只绑定 monitor 角色通道；V4 传入 a。 */
+export function useMonitor(camera: CameraChannelContext) {
   const { status, cameraOpen, busy, operation, errorMessage, clearError, disposed } = camera;
 
-  const monitorRunning = computed(() => status.value?.monitor.running ?? false);
+  const monitorRunning = computed(() => status.value.monitor.running);
   const monitorStateText = computed(() => {
     if (operation.value === "monitor-start") return "正在启动…";
     if (operation.value === "monitor-stop") return "正在停止…";
-    return monitorRunning.value ? "运行中" : "未运行";
+    return monitorRunning.value ? "监听中" : "已停止";
   });
-  /** 当前帧真实分辨率：优先取后端状态，未打开时回退到表单配置。 */
-  const frameWidth = computed(() => status.value?.width ?? camera.width.value);
-  const frameHeight = computed(() => status.value?.height ?? camera.height.value);
-  /** 高分辨率（最大边 > 640）才显示识别区，低分辨率走全图。 */
+  const frameWidth = computed(() => status.value.width ?? camera.draft.width);
+  const frameHeight = computed(() => status.value.height ?? camera.draft.height);
   const showScanWindow = computed(() => Math.max(frameWidth.value, frameHeight.value) > 640);
   const monitorModeText = computed(() =>
-    status.value?.monitor.mode === "roi"
+    status.value.monitor.mode === "roi"
       ? "ROI 跟踪"
       : showScanWindow.value
-        ? "识别区 YOLO"
+        ? "YOLO + ROI"
         : "全图 YOLO",
   );
   const lastInferenceText = computed(() => {
-    const value = status.value?.monitor.lastInferenceMs;
-    return value == null ? "—" : `${value.toFixed(1)} ms`;
+    const value = status.value.monitor.lastInferenceMs;
+    return monitorRunning.value && value != null ? `${value.toFixed(1)} ms` : "—";
   });
 
   async function startMonitoring() {
-    if (busy.value || !cameraOpen.value || monitorRunning.value) return;
-
+    if (camera.role !== "monitor" || busy.value || !cameraOpen.value || monitorRunning.value) return;
     operation.value = "monitor-start";
+    camera.markMutation();
     clearError();
     try {
-      const result = await invoke<MonitorStatus>("start_monitoring");
-      if (disposed.value) return;
-      if (status.value) status.value.monitor = result;
+      const result = await invoke<MonitorStatus>("start_monitoring", {
+        channelId: camera.channelId,
+      });
+      if (!disposed.value) status.value.monitor = result;
     } catch (error) {
-      if (!disposed.value)
-        errorMessage.value = `启动条码监听失败：${error instanceof Error ? error.message : String(error)}`;
+      if (!disposed.value) errorMessage.value = `启动条码监听失败：${errorText(error)}`;
     } finally {
+      camera.markMutation();
       operation.value = "";
     }
   }
 
   async function stopMonitoring() {
-    if (busy.value || !monitorRunning.value) return;
+    if (camera.role !== "monitor" || busy.value || !monitorRunning.value) return;
     operation.value = "monitor-stop";
+    camera.markMutation();
     clearError();
     try {
-      await invoke<void>("stop_monitoring");
-      if (disposed.value) return;
-      if (status.value) status.value.monitor.running = false;
+      await invoke<void>("stop_monitoring", { channelId: camera.channelId });
+      if (!disposed.value) {
+        status.value.monitor = emptyMonitorStatus();
+        camera.detections.value = [];
+      }
     } catch (error) {
-      if (!disposed.value)
-        errorMessage.value = `停止条码监听失败：${error instanceof Error ? error.message : String(error)}`;
+      if (!disposed.value) errorMessage.value = `停止条码监听失败：${errorText(error)}`;
     } finally {
+      camera.markMutation();
       operation.value = "";
     }
   }

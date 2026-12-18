@@ -1,4 +1,4 @@
-//! 摄像头会话：信号源打开 + 采集 worker 线程（解码/预览/送编码/送监听）。
+//! 单通道摄像头会话：A 只接监听，B 只接录制；两路各自解码、预览和释放资源。
 
 use super::monitor_worker::{MonitorWorker, SharedMonitorStatus, UploadContext};
 use super::preview::publish_preview;
@@ -9,7 +9,7 @@ use super::recorder::{
 };
 use crate::data::camera_device as device;
 use crate::data::camera_types::{
-    CameraSource, CameraState, CameraStatus, OpenCameraRequest, RecordingResult,
+    CameraRole, CameraSource, CameraState, CameraStatus, OpenCameraRequest, RecordingResult,
 };
 use crate::data::encoder::{DEFAULT_SEGMENT_DURATION, EncoderConfig};
 use crate::data::frame::SourceFrame;
@@ -43,10 +43,14 @@ enum ControlCommand {
     StopMonitoring {
         response: Sender<Result<(), String>>,
     },
+    /// worker 单线程确认门控变化；停送确认后编码器才 drain，防止末尾帧串段。
+    SetRecordingGate {
+        enabled: bool,
+        response: Sender<Result<(), String>>,
+    },
     Shutdown,
 }
 
-/// 信号源：本机采集设备，或已建立出流的 RTSP 会话。
 enum CaptureSource {
     Native(CallbackCamera),
     Network(RtspSession),
@@ -60,13 +64,11 @@ impl CaptureSource {
                     eprintln!("停止摄像头采集失败：{error}");
                 }
             }
-            // 中断回调让阻塞中的 av_read_frame 立刻返回，随后 join 读取线程。
             Self::Network(session) => session.shutdown(),
         }
     }
 }
 
-/// 打开阶段确定下来的信号源与它真实的分辨率、帧率。
 struct OpenedSource {
     source: CaptureSource,
     width: u32,
@@ -76,10 +78,12 @@ struct OpenedSource {
 }
 
 pub struct CameraSession {
+    channel_id: String,
+    role: CameraRole,
     source: CaptureSource,
     control_tx: Sender<ControlCommand>,
     worker: Option<JoinHandle<()>>,
-    encoder_command_tx: Sender<EncoderCommand>,
+    encoder_command_tx: Option<Sender<EncoderCommand>>,
     encoder_thread: Option<JoinHandle<()>>,
     status: SharedStatus,
     monitor_status: SharedMonitorStatus,
@@ -87,13 +91,11 @@ pub struct CameraSession {
     width: u32,
     height: u32,
     fps: u32,
-    /// 上传候选的来源盖章：本机采集 = "camera"，网络流 = "rtsp"。
     upload_source: &'static str,
 }
 
-/// 按 `CameraSource` 建立信号源。本机设备只创建（不启动）采集对象，
-/// RTSP 则阻塞到首帧解出，以便拿到码流的真实分辨率。
 fn open_source(
+    channel_id: &str,
     request: &OpenCameraRequest,
     frame_tx: &Sender<SourceFrame>,
     dropped: &Arc<AtomicU64>,
@@ -110,15 +112,13 @@ fn open_source(
                         callback_dropped.fetch_add(1, Ordering::Relaxed);
                     }
                 })
-                .map_err(|error| format!("打开摄像头 {index} 失败：{error}"))?;
+                .map_err(|error| format!("{}打开失败：设备 {index}：{error}", channel_id))?;
 
             let format = camera
                 .camera_format()
                 .map_err(|error| format!("读取摄像头格式失败：{error}"))?;
             let width = format.resolution().width();
             let height = format.resolution().height();
-            // Windows MediaFoundation 刷新格式时可能把 MF_MT_FRAME_RATE 的分母读成 1。
-            // 优先使用打开前从原生格式列表选出的真实帧率。
             let fps = effective_fps(
                 selected_format.map(|selected| selected.frame_rate()),
                 format.frame_rate(),
@@ -126,7 +126,8 @@ fn open_source(
             );
             let label = camera.info().human_name();
             eprintln!(
-                "摄像头 {index} 打开：{width}x{height} @ {fps}fps，像素格式 {:?}",
+                "{}（设备 {index}）打开：{width}x{height} @ {fps}fps，像素格式 {:?}",
+                channel_id,
                 format.format()
             );
 
@@ -143,9 +144,11 @@ fn open_source(
             let width = session.width();
             let height = session.height();
             let label = session.label().to_string();
-            // SDP 里的帧率不可靠，编码器帧率参数统一用请求里的帧率。
             let fps = request.fps;
-            eprintln!("{label} 出流：{width}x{height}，编码帧率参数 {fps}fps");
+            eprintln!(
+                "{} RTSP 出流：{width}x{height}，编码帧率参数 {fps}fps",
+                channel_id
+            );
 
             Ok(OpenedSource {
                 source: CaptureSource::Network(session),
@@ -161,8 +164,12 @@ fn open_source(
 impl CameraSession {
     pub fn open(
         app: AppHandle,
+        channel_id: String,
+        role: CameraRole,
         request: &OpenCameraRequest,
         status: SharedStatus,
+        monitor_status: SharedMonitorStatus,
+        dropped_frames: Arc<AtomicU64>,
         preview_hub: PreviewHub,
     ) -> Result<Self, String> {
         request.validate()?;
@@ -173,21 +180,19 @@ impl CameraSession {
         };
         let (frame_tx, frame_rx) = bounded::<SourceFrame>(FRAME_QUEUE_SIZE);
         let (control_tx, control_rx) = bounded::<ControlCommand>(16);
-        let dropped_frames = Arc::new(AtomicU64::new(0));
+        dropped_frames.store(0, Ordering::Relaxed);
 
-        // 先建立信号源：两条路径都在这里把真实分辨率与帧率定下来，
-        // 后面的 worker 与编码线程只依赖这几个数值。
         let OpenedSource {
             mut source,
             width,
             height,
             fps,
             label,
-        } = open_source(request, &frame_tx, &dropped_frames)?;
+        } = open_source(&channel_id, request, &frame_tx, &dropped_frames)?;
 
         {
             let mut current = status.write().map_err(|_| "状态锁已损坏")?;
-            *current = CameraStatus::default();
+            *current = CameraStatus::for_channel(channel_id.clone(), role);
             current.state = CameraState::Capturing;
             current.device_name = Some(label);
             current.width = Some(width);
@@ -195,38 +200,49 @@ impl CameraSession {
             current.fps = Some(fps);
         }
 
-        let monitor_status = Arc::new(RwLock::new(MonitorStatus::default()));
-
-        // 常驻编码线程随会话启动待命：开始/停止录制只是线程内开关 muxer，
-        // 初始化开销（含无 GPU 时的 nvenc/qsv 探测）不会阻塞 worker。
-        let (encoder_frame_tx, encoder_frame_rx) = bounded::<EncoderFrame>(ENCODER_QUEUE_SIZE);
-        let (encoder_command_tx, encoder_command_rx) = bounded::<EncoderCommand>(4);
-        let recording_shared = Arc::new(RecordingShared::default());
-        let encoder_shared = Arc::clone(&recording_shared);
-        let encoder_status = Arc::clone(&status);
-        let encoder_dropped = Arc::clone(&dropped_frames);
-        let encoder_thread = thread::Builder::new()
-            .name("video-encoder".into())
-            .spawn(move || {
-                run_resident_encoder(
-                    encoder_frame_rx,
-                    encoder_command_rx,
-                    encoder_shared,
-                    encoder_status,
-                    encoder_dropped,
-                );
-            })
-            .map_err(|error| format!("启动编码线程失败：{error}"))?;
+        // 只有 recorder 角色创建常驻编码线程；监听通道不承担 H.264 开销。
+        let mut encoder_command_tx = None;
+        let mut encoder_thread = None;
+        let mut encoder_frame_tx = None;
+        let mut recording_shared = None;
+        if role == CameraRole::Recorder {
+            let (frame_tx, frame_rx) = bounded::<EncoderFrame>(ENCODER_QUEUE_SIZE);
+            let (command_tx, command_rx) = bounded::<EncoderCommand>(4);
+            let shared = Arc::new(RecordingShared::default());
+            let encoder_shared = Arc::clone(&shared);
+            let encoder_status = Arc::clone(&status);
+            let encoder_dropped = Arc::clone(&dropped_frames);
+            encoder_thread = Some(
+                thread::Builder::new()
+                    .name("video-encoder-b".into())
+                    .spawn(move || {
+                        run_resident_encoder(
+                            frame_rx,
+                            command_rx,
+                            encoder_shared,
+                            encoder_status,
+                            encoder_dropped,
+                        );
+                    })
+                    .map_err(|error| format!("启动编码线程失败：{error}"))?,
+            );
+            encoder_command_tx = Some(command_tx);
+            encoder_frame_tx = Some(frame_tx);
+            recording_shared = Some(shared);
+        }
 
         let worker_status = Arc::clone(&status);
         let worker_monitor_status = Arc::clone(&monitor_status);
         let worker_dropped = Arc::clone(&dropped_frames);
-        let worker_shared = Arc::clone(&recording_shared);
+        let worker_name = format!("camera-pipeline-{channel_id}");
+        let worker_channel_id = channel_id.clone();
         let worker = thread::Builder::new()
-            .name("camera-pipeline".into())
+            .name(worker_name)
             .spawn(move || {
                 run_worker(
                     app,
+                    worker_channel_id,
+                    role,
                     frame_rx,
                     control_rx,
                     worker_status,
@@ -235,28 +251,28 @@ impl CameraSession {
                     width,
                     height,
                     encoder_frame_tx,
-                    worker_shared,
+                    recording_shared,
                     preview_hub,
                 );
             })
             .map_err(|error| format!("启动摄像头处理线程失败：{error}"))?;
 
-        // 本机设备到这里才真正启动采集，保证 worker 已在消费帧队列；
-        // RTSP 源在 open_source 里已经开始出流，不需要重复启动。
         if let CaptureSource::Native(camera) = &mut source
             && let Err(error) = camera.open_stream()
         {
             let _ = control_tx.send(ControlCommand::Shutdown);
             let _ = worker.join();
-            return Err(format!("启动摄像头采集失败：{error}"));
+            return Err(format!("通道 {channel_id} 启动采集失败：{error}"));
         }
 
         Ok(Self {
+            channel_id,
+            role,
             source,
             control_tx,
             worker: Some(worker),
             encoder_command_tx,
-            encoder_thread: Some(encoder_thread),
+            encoder_thread,
             status,
             monitor_status,
             dropped_frames,
@@ -267,8 +283,21 @@ impl CameraSession {
         })
     }
 
+    fn set_recording_gate(&self, enabled: bool) -> Result<(), String> {
+        let (response, result) = bounded(1);
+        self.control_tx
+            .send(ControlCommand::SetRecordingGate { enabled, response })
+            .map_err(|_| "摄像头处理线程已停止".to_string())?;
+        result
+            .recv()
+            .map_err(|_| "切换录制送帧门控时处理线程异常退出".to_string())?
+    }
+
     pub fn start_recording(&self, output_dir: &Path) -> Result<RecordingResult, String> {
-        let path = output_dir.join(recording_directory_name(now_millis()?));
+        if self.role != CameraRole::Recorder {
+            return Err(format!("通道 {} 不是录制通道", self.channel_id));
+        }
+        let path = output_dir.join(recording_directory_name(&self.channel_id, now_millis()?));
         let config = EncoderConfig {
             width: self.width,
             height: self.height,
@@ -278,16 +307,33 @@ impl CameraSession {
         };
         let (response, result) = bounded(1);
         self.encoder_command_tx
+            .as_ref()
+            .ok_or_else(|| format!("通道 {} 编码器未就绪", self.channel_id))?
             .send(EncoderCommand::Start { config, response })
             .map_err(|_| "编码线程已停止".to_string())?;
-        result
+        let started = result
             .recv()
-            .map_err(|_| "启动录制时编码线程异常退出".to_string())?
+            .map_err(|_| "启动录制时编码线程异常退出".to_string())??;
+        // 编码器已就绪才允许 worker 送帧；此前的帧不属于本轮录制。
+        if let Err(error) = self.set_recording_gate(true) {
+            let _ = self.stop_recording();
+            return Err(error);
+        }
+        Ok(started)
     }
 
     pub fn stop_recording(&self) -> Result<RecordingResult, String> {
+        if self.role != CameraRole::Recorder {
+            return Err(format!("通道 {} 不是录制通道", self.channel_id));
+        }
+        // 先等 worker 处理完当前帧并确认停送，再让编码器 drain。
+        if let Err(error) = self.set_recording_gate(false) {
+            eprintln!("{}停止送帧确认失败：{error}", self.channel_id);
+        }
         let (response, result) = bounded(1);
         self.encoder_command_tx
+            .as_ref()
+            .ok_or_else(|| format!("通道 {} 编码器未就绪", self.channel_id))?
             .send(EncoderCommand::Stop { response })
             .map_err(|_| "编码线程已停止".to_string())?;
         result
@@ -301,7 +347,9 @@ impl CameraSession {
         model: SharedYoloModel,
         upload: Option<UploadProducer>,
     ) -> Result<MonitorStatus, String> {
-        // 候选事件的来源与设备名在会话层盖章；设备名取自打开时写入的状态。
+        if self.role != CameraRole::Monitor {
+            return Err(format!("通道 {} 不是监听通道", self.channel_id));
+        }
         let upload = upload.map(|producer| UploadContext {
             producer,
             source: self.upload_source,
@@ -326,6 +374,9 @@ impl CameraSession {
     }
 
     pub fn stop_monitoring(&self) -> Result<(), String> {
+        if self.role != CameraRole::Monitor {
+            return Err(format!("通道 {} 不是监听通道", self.channel_id));
+        }
         let (response, result) = bounded(1);
         self.control_tx
             .send(ControlCommand::StopMonitoring { response })
@@ -340,7 +391,7 @@ impl CameraSession {
             .status
             .read()
             .map(|value| value.clone())
-            .unwrap_or_default();
+            .unwrap_or_else(|_| CameraStatus::for_channel(self.channel_id.clone(), self.role));
         status.dropped_frames = self.dropped_frames.load(Ordering::Relaxed);
         status.monitor = self
             .monitor_status
@@ -353,19 +404,17 @@ impl CameraSession {
 
 impl Drop for CameraSession {
     fn drop(&mut self) {
-        // 先停信号源：本机设备停流，RTSP 置位中断标记让阻塞读立刻返回。
         self.source.shutdown();
         let _ = self.control_tx.send(ControlCommand::Shutdown);
         if let Some(worker) = self.worker.take()
             && worker.join().is_err()
         {
-            eprintln!("摄像头处理线程异常退出");
+            eprintln!("{}处理线程异常退出", self.channel_id);
         }
-        // worker 退出后帧通道断开，编码线程收尾未完成录制后自行退出。
         if let Some(encoder) = self.encoder_thread.take()
             && encoder.join().is_err()
         {
-            eprintln!("编码线程异常退出");
+            eprintln!("{}编码线程异常退出", self.channel_id);
         }
     }
 }
@@ -373,6 +422,8 @@ impl Drop for CameraSession {
 #[allow(clippy::too_many_arguments)]
 fn run_worker(
     app: AppHandle,
+    channel_id: String,
+    role: CameraRole,
     frame_rx: Receiver<SourceFrame>,
     control_rx: Receiver<ControlCommand>,
     status: SharedStatus,
@@ -380,15 +431,14 @@ fn run_worker(
     dropped_frames: Arc<AtomicU64>,
     width: u32,
     height: u32,
-    encoder_frame_tx: Sender<EncoderFrame>,
-    recording_shared: Arc<RecordingShared>,
+    encoder_frame_tx: Option<Sender<EncoderFrame>>,
+    recording_shared: Option<Arc<RecordingShared>>,
     preview_hub: PreviewHub,
 ) {
     let mut monitor: Option<MonitorWorker> = None;
-    // nokhwa 的 NV12/YUYV 解码器检查 slice 长度，而不是 Vec 容量。
+    let mut recording_gate = false;
     let mut rgb = vec![0; width as usize * height as usize * 3];
     let mut last_preview = Instant::now() - PREVIEW_INTERVAL;
-    // 临时诊断：统计各阶段耗时定位丢帧瓶颈，确认后移除。
     let mut diag_frames = 0u32;
     let mut diag_decode = Duration::ZERO;
     let mut diag_preview = Duration::ZERO;
@@ -397,7 +447,7 @@ fn run_worker(
 
     'worker: loop {
         while let Ok(command) = control_rx.try_recv() {
-            if handle_control(command, &mut monitor, &monitor_status) {
+            if handle_control(command, &mut monitor, &monitor_status, &mut recording_gate) {
                 break 'worker;
             }
         }
@@ -412,20 +462,19 @@ fn run_worker(
                             Err(error) => Err(format!("解码摄像头帧失败：{error}")),
                         }
                     }
-                    // RTSP 帧已在读取线程解成 RGB24；尺寸以帧为准，可能与请求不同。
                     SourceFrame::Network(network) => {
                         Ok((network.width, network.height, network.data.as_ref()))
                     }
                 };
                 diag_decode += decode_started.elapsed();
+                let is_recording = recording_gate
+                    && recording_shared
+                        .as_ref()
+                        .is_some_and(|shared| shared.recording.load(Ordering::Relaxed));
                 let (frame_width, frame_height, pixels) = match decoded {
                     Ok(value) => value,
                     Err(error) => {
-                        set_frame_error(
-                            &status,
-                            recording_shared.recording.load(Ordering::Relaxed),
-                            error,
-                        );
+                        set_frame_error(&status, is_recording, error);
                         continue;
                     }
                 };
@@ -435,8 +484,10 @@ fn run_worker(
                 if let Ok(mut current) = status.write() {
                     current.captured_frames += 1;
                     current.dropped_frames = dropped;
-                    current.encoded_frames =
-                        recording_shared.encoded_frames.load(Ordering::Relaxed);
+                    current.encoded_frames = recording_shared
+                        .as_ref()
+                        .map(|shared| shared.encoded_frames.load(Ordering::Relaxed))
+                        .unwrap_or(0);
                 }
 
                 if let Some(worker) = monitor.as_ref() {
@@ -445,24 +496,31 @@ fn run_worker(
 
                 if last_preview.elapsed() >= PREVIEW_INTERVAL {
                     let preview_started = Instant::now();
-                    publish_preview(&preview_hub, &app, pixels, frame_width, frame_height);
-                    // 检测框走轻量 IPC 事件：数据小，200ms 一刷，前端 SVG 叠加层订阅。
-                    let detections = monitor_status
-                        .read()
-                        .map(|current| current.detections.clone())
-                        .unwrap_or_default();
-                    if let Err(error) = app.emit("camera-detections", detections) {
-                        eprintln!("发送检测框事件失败：{error}");
+                    publish_preview(
+                        &preview_hub,
+                        &app,
+                        &channel_id,
+                        pixels,
+                        frame_width,
+                        frame_height,
+                    );
+                    if role == CameraRole::Monitor {
+                        let detections = monitor_status
+                            .read()
+                            .map(|current| current.detections.clone())
+                            .unwrap_or_default();
+                        if let Err(error) = app.emit("camera-detections", detections) {
+                            eprintln!("发送检测框事件失败：{error}");
+                        }
                     }
                     diag_preview += preview_started.elapsed();
                     last_preview = Instant::now();
                 }
 
-                // 录制中才把帧交给常驻编码线程：一份 6MB 拷贝 + try_send。
-                // 队列满说明编码持续跟不上，计为丢弃；编码线程内的错误由它自行收尾上报。
                 let encode_started = Instant::now();
-                if recording_shared.recording.load(Ordering::Relaxed)
-                    && encoder_frame_tx
+                if is_recording
+                    && let Some(encoder_tx) = encoder_frame_tx.as_ref()
+                    && encoder_tx
                         .try_send(EncoderFrame {
                             data: Arc::from(pixels),
                             captured_at,
@@ -476,7 +534,8 @@ fn run_worker(
                 diag_frames += 1;
                 if diag_since.elapsed() >= Duration::from_secs(2) {
                     eprintln!(
-                        "pipeline 诊断：{} 帧，平均每帧 decode {:?}，窗口内 preview 共 {:?} / encode 共 {:?}，累计丢弃 {}",
+                        "{} pipeline：{} 帧，平均 decode {:?}，窗口 preview {:?} / encode {:?}，累计丢弃 {}",
+                        channel_id,
                         diag_frames,
                         diag_decode / diag_frames.max(1),
                         diag_preview,
@@ -500,6 +559,7 @@ fn handle_control(
     command: ControlCommand,
     monitor: &mut Option<MonitorWorker>,
     monitor_status: &SharedMonitorStatus,
+    recording_gate: &mut bool,
 ) -> bool {
     match command {
         ControlCommand::StartMonitoring {
@@ -532,6 +592,11 @@ fn handle_control(
             if let Ok(mut current) = monitor_status.write() {
                 *current = MonitorStatus::default();
             }
+            let _ = response.send(Ok(()));
+            false
+        }
+        ControlCommand::SetRecordingGate { enabled, response } => {
+            *recording_gate = enabled;
             let _ = response.send(Ok(()));
             false
         }
@@ -569,8 +634,27 @@ mod tests {
     #[test]
     fn uses_native_format_fps_instead_of_mediafoundation_denominator() {
         assert_eq!(effective_fps(Some(30), 1, 60), 30);
-        assert_eq!(effective_fps(None, 1, 30), 30);
+        assert_eq!(effective_fps(None, 1, 60), 60);
         assert_eq!(effective_fps(None, 25, 30), 25);
+    }
+
+    #[test]
+    fn recording_gate_changes_only_after_worker_acknowledgement() {
+        let mut monitor = None;
+        let monitor_status = SharedMonitorStatus::default();
+        let mut gate = false;
+        for enabled in [true, false] {
+            let (response, result) = bounded(1);
+            let shutdown = handle_control(
+                ControlCommand::SetRecordingGate { enabled, response },
+                &mut monitor,
+                &monitor_status,
+                &mut gate,
+            );
+            assert!(!shutdown);
+            result.recv().unwrap().unwrap();
+            assert_eq!(gate, enabled);
+        }
     }
 
     #[test]

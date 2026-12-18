@@ -2,13 +2,7 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { OverlayName, SessionStatus } from "../types";
 
-// 顶部工具栏：品牌 + 会话状态 + 覆盖层入口 + 无边框窗口控制。
-// 无边框窗口（decorations:false）：整条 header 兼作拖拽区，右端自绘隐藏/关闭。
-defineProps<{
-  /** 初始化期间禁用覆盖层入口，只留窗口控制。 */
-  booting: boolean;
-  status: SessionStatus;
-}>();
+defineProps<{ booting: boolean; status: SessionStatus }>();
 const emit = defineEmits<{ openOverlay: [name: OverlayName] }>();
 
 function minimizeWindow() {
@@ -25,13 +19,8 @@ function closeWindow() {
     // 浏览器预览无窗口对象。
   }
 }
-
-// 无边框窗口拖拽：data-tauri-drag-region 只对属性所在元素本身生效，
-// 这里手动兜底——任何非交互区域（避开按钮/输入）左键按下即开始拖窗。
 function onHeaderMousedown(event: MouseEvent) {
-  if (event.button !== 0) return;
-  const target = event.target as HTMLElement;
-  if (target.closest("button, a, input, select")) return;
+  if (event.button !== 0 || (event.target as HTMLElement).closest("button, a, input, select")) return;
   try {
     void getCurrentWindow().startDragging().catch((error) => console.warn("拖拽失败", error));
   } catch {
@@ -50,7 +39,18 @@ function onHeaderMousedown(event: MouseEvent) {
     <div class="nav-status" aria-live="polite">
       <span class="nav-local"><i aria-hidden="true"></i>本地会话</span>
       <span class="nav-divider" aria-hidden="true"></span>
-      <span class="nav-session" :class="`is-${status.cls}`">{{ status.text }}</span>
+      <span v-if="status.bootText" class="nav-session">{{ status.bootText }}</span>
+      <span v-else class="nav-session">
+        <template v-for="(channel, index) in status.channels" :key="channel.channelId">
+          <span v-if="index > 0" class="nav-sep" aria-hidden="true">·</span>
+          <span :class="channel.role === 'recorder' ? 'nav-b' : 'nav-a'">
+            <span :class="[`nav-channel`, `is-${channel.cls}`, { 'is-recording': channel.recording }]">
+              <i aria-hidden="true"></i>{{ channel.text }}
+              <b v-if="channel.recording">{{ channel.clock }}</b>
+            </span>
+          </span>
+        </template>
+      </span>
     </div>
 
     <nav class="nav-actions" aria-label="设置与记录">
@@ -67,28 +67,16 @@ function onHeaderMousedown(event: MouseEvent) {
         检测记录
       </button>
       <span class="nav-divider" aria-hidden="true"></span>
-      <span class="nav-code">VISION LAB / 01</span>
-      <span class="nav-divider" aria-hidden="true"></span>
       <div class="nav-caption" role="group" aria-label="窗口控制">
-        <button class="nav-caption-btn" type="button" aria-label="隐藏到任务栏" title="隐藏" @click="minimizeWindow">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M5 12h14"/></svg>
-        </button>
-        <button class="nav-caption-btn is-close" type="button" aria-label="关闭程序" title="关闭" @click="closeWindow">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
-        </button>
+        <button class="nav-caption-btn" type="button" aria-label="隐藏到任务栏" title="隐藏" @click="minimizeWindow"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M5 12h14"/></svg></button>
+        <button class="nav-caption-btn is-close" type="button" aria-label="关闭程序" title="关闭" @click="closeWindow"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
       </div>
     </nav>
   </header>
 </template>
 
 <style scoped>
-.nav-bar {
-  flex: none; z-index: 40; height: var(--nav-h);
-  display: flex; align-items: center; justify-content: space-between; gap: var(--space-4);
-  padding-inline: var(--space-4);
-  border-bottom: var(--border-w) solid var(--color-line); background: var(--color-bg);
-  user-select: none; /* 拖拽时避免选中文字 */
-}
+.nav-bar { flex: none; z-index: 40; height: var(--nav-h); display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); padding-inline: var(--space-4); border-bottom: var(--border-w) solid var(--color-line); background: var(--color-bg); user-select: none; }
 .nav-brand { display: inline-flex; align-items: center; gap: var(--space-2h); }
 .nav-mark { position: relative; width: 32px; height: 32px; display: grid; place-items: center; border: var(--border-w) solid var(--color-ink); background: var(--color-primary); }
 .nav-mark span { position: absolute; background: var(--color-on-primary); }
@@ -96,32 +84,28 @@ function onHeaderMousedown(event: MouseEvent) {
 .nav-mark span:last-child { width: 2px; height: 14px; }
 .nav-wordmark { font: 700 var(--text-sm)/1 var(--font-display); letter-spacing: .04em; white-space: nowrap; }
 .nav-wordmark strong { font-weight: 400; color: var(--color-ink-2); }
-.nav-status { display: flex; align-items: center; gap: var(--space-3); color: var(--color-ink-3); font-size: var(--text-xs); min-width: 0; }
-.nav-local { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--color-ink-2); white-space: nowrap; }
+.nav-status { display: flex; align-items: center; gap: var(--space-3); color: var(--color-ink-3); font-size: var(--text-xs); min-width: 0; white-space: nowrap; }
+.nav-local { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--color-ink-2); }
 .nav-local i { width: 6px; height: 6px; background: var(--color-primary); }
 .nav-divider { width: 1px; height: 16px; background: var(--color-line); flex: none; }
-.nav-session { color: var(--color-ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.nav-session.is-recording, .nav-session.is-stopping, .nav-session.is-error { color: var(--color-accent-ink); font-weight: 650; }
+.nav-session, .nav-a, .nav-b, .nav-channel { display: inline-flex; align-items: center; gap: 8px; }
+.nav-session { color: var(--color-ink-2); overflow: hidden; }
+.nav-channel i { width: 6px; height: 6px; background: var(--color-ink-3); flex: none; }
+.nav-channel.is-capturing i { background: var(--color-ink); }
+.nav-channel.is-recording { color: var(--color-accent-ink); font-weight: 650; }
+.nav-channel.is-recording i { border-radius: 50%; background: var(--color-record); animation: nav-blink 1.2s steps(2, start) infinite; }
+.nav-channel.is-error { color: var(--color-accent-ink); }
+.nav-channel b { font: 500 var(--text-xs)/1 var(--font-mono); font-variant-numeric: tabular-nums; }
+.nav-sep { color: var(--color-ink-3); }
 .nav-actions { display: flex; align-items: center; gap: var(--space-1); }
-.nav-btn {
-  display: inline-flex; align-items: center; gap: var(--space-2);
-  min-height: 36px; padding: 0 var(--space-2h);
-  border: var(--border-w) solid transparent; background: transparent;
-  color: var(--color-ink-2); font-size: var(--text-xs); font-weight: 600; cursor: pointer;
-  transition: background 180ms, color 180ms;
-}
+.nav-btn { display: inline-flex; align-items: center; gap: var(--space-2); min-height: 36px; padding: 0 var(--space-2h); border: var(--border-w) solid transparent; background: transparent; color: var(--color-ink-2); font-size: var(--text-xs); font-weight: 600; cursor: pointer; transition: background 180ms, color 180ms; }
 .nav-btn:hover:not(:disabled) { background: var(--color-surface-2); color: var(--color-ink); }
 .nav-btn:disabled { opacity: .45; cursor: not-allowed; }
 .nav-btn svg { width: 16px; height: 16px; }
-.nav-code { color: var(--color-ink-3); font: 500 var(--text-xs)/1 var(--font-mono); letter-spacing: .06em; white-space: nowrap; }
-/* 窗口控制：方块硬边按钮，关闭键 hover 转信号红 */
 .nav-caption { display: flex; align-items: center; }
-.nav-caption-btn {
-  display: inline-grid; place-items: center; width: 40px; height: 36px;
-  border: 0; background: transparent; color: var(--color-ink-2); cursor: pointer;
-  transition: background 180ms, color 180ms;
-}
+.nav-caption-btn { display: inline-grid; place-items: center; width: 40px; height: 36px; border: 0; background: transparent; color: var(--color-ink-2); cursor: pointer; transition: background 180ms, color 180ms; }
 .nav-caption-btn:hover { background: var(--color-surface-2); color: var(--color-ink); }
 .nav-caption-btn.is-close:hover { background: var(--color-primary); color: var(--color-on-primary); }
 .nav-caption-btn svg { width: 16px; height: 16px; }
+@keyframes nav-blink { 50% { opacity: .15; } }
 </style>

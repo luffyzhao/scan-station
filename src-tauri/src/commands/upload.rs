@@ -20,9 +20,10 @@ pub async fn save_upload_url(
     run_blocking(move || {
         let url = url.trim().to_string();
         validate_upload_url(&url)?;
-        let mut config = AppConfig::load(&app);
-        config.upload_url = url.clone();
-        config.save(&app)?;
+        let config = AppConfig::update(&app, |config| {
+            config.upload_url = url.clone();
+            Ok(())
+        })?;
         upload.set_url(url);
         Ok(config.redacted())
     })

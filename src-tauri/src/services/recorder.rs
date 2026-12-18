@@ -105,6 +105,7 @@ pub(super) fn run_resident_encoder(
                                     current.state = CameraState::Recording;
                                     current.encoded_frames = 0;
                                     current.output_path = Some(path.clone());
+                                    current.recording_started_at_ms = Some(now_millis().unwrap_or_default());
                                     current.last_error = None;
                                 }
                                 let _ = response.send(Ok(RecordingResult::started(path)));
@@ -183,6 +184,7 @@ fn finish_active(
         current.encoded_frames = result.encoded_frames;
         current.dropped_frames = dropped;
         current.output_path = Some(result.path.clone());
+        current.recording_started_at_ms = None;
         match &outcome {
             Ok(()) => {
                 current.state = CameraState::Capturing;
@@ -194,8 +196,8 @@ fn finish_active(
     outcome.map(|()| result)
 }
 
-pub(super) fn recording_directory_name(timestamp_ms: u64) -> String {
-    format!("recording-{timestamp_ms}")
+pub(super) fn recording_directory_name(channel_id: &str, timestamp_ms: u64) -> String {
+    format!("recording-{channel_id}-{timestamp_ms}")
 }
 
 pub(super) fn now_millis() -> Result<u64, String> {
@@ -210,7 +212,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recording_name_is_timestamped_directory() {
-        assert_eq!(recording_directory_name(1234), "recording-1234");
+    fn recording_name_contains_channel_and_timestamp() {
+        assert_eq!(recording_directory_name("b", 1234), "recording-b-1234");
+        assert_eq!(
+            recording_directory_name("record-c", 1234),
+            "recording-record-c-1234"
+        );
     }
 }

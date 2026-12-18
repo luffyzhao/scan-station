@@ -16,7 +16,7 @@ const initSub = ref("环境与依赖自检");
 const initError = ref("");
 const snapshot = ref<InitialSnapshot | null>(null);
 const overlay = ref<OverlayName>("");
-const sessionStatus = ref<SessionStatus>({ text: "正在初始化…", cls: "idle" });
+const sessionStatus = ref<SessionStatus>({ bootText: "正在初始化…", channels: [] });
 provide(SESSION_STATUS_KEY, sessionStatus);
 
 let progressUnlisten: UnlistenFn | null = null;
@@ -24,7 +24,7 @@ let progressUnlisten: UnlistenFn | null = null;
 async function runInit() {
   phase.value = "boot";
   initError.value = "";
-  sessionStatus.value = { text: "正在初始化…", cls: "idle" };
+  sessionStatus.value = { bootText: "正在初始化…", channels: [] };
   try {
     const already = await invoke<boolean>("is_initialized").catch(() => null);
     if (already === null) {

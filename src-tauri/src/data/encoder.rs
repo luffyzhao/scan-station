@@ -1,7 +1,8 @@
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use ffmpeg::software::scaling::{context::Context as ScalingContext, flag::Flags as ScalingFlags};
 use ffmpeg::{Dictionary, Packet, Rational, codec, format, frame};
@@ -12,6 +13,9 @@ static FFMPEG_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 // nvenc/qsv 的 open 探测在无对应 GPU 时可耗时数百毫秒到秒级，每进程只探测一次。
 static PROBED_CANDIDATE: OnceLock<&'static EncoderCandidate> = OnceLock::new();
 
+pub const DEFAULT_SEGMENT_DURATION: Duration = Duration::from_secs(30 * 60);
+const TIMESTAMP_TIME_BASE: Rational = Rational(1, 1_000);
+
 /// H.264 编码候选：参数差异（像素格式、质量旋钮）随编码器而定。
 struct EncoderCandidate {
     name: &'static str,
@@ -19,7 +23,6 @@ struct EncoderCandidate {
     options: &'static [(&'static str, &'static str)],
 }
 
-// 录制在 worker 线程上同步编码，libx264 软编 1080p 每帧约 10-30ms。
 // 优先尝试硬件编码器（NVIDIA nvenc / Intel qsv），open 失败（无对应 GPU/驱动）时逐级回退。
 const ENCODER_CANDIDATES: &[EncoderCandidate] = &[
     EncoderCandidate {
@@ -58,7 +61,8 @@ pub struct EncoderConfig {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    pub output: PathBuf,
+    pub output_dir: PathBuf,
+    pub segment_duration: Duration,
 }
 
 #[derive(Debug, Error)]
@@ -82,7 +86,7 @@ pub enum EncoderError {
 }
 
 pub trait VideoEncoder {
-    fn write_rgb24(&mut self, frame: &[u8]) -> Result<(), EncoderError>;
+    fn write_rgb24(&mut self, frame: &[u8], captured_at: Instant) -> Result<(), EncoderError>;
     fn finish(self: Box<Self>) -> Result<(), EncoderError>;
 }
 
@@ -96,43 +100,107 @@ fn ensure_ffmpeg_init() -> Result<(), String> {
         .clone()
 }
 
+/// 一个独立可播放的 fMP4 分段。输入 PTS 使用整次录制的毫秒时间线，
+/// 写入每个文件前减去本段首帧 PTS，保证每段都从零开始。
+struct SegmentOutput {
+    context: format::context::Output,
+    stream_index: usize,
+    time_base: Rational,
+    first_pts: Option<i64>,
+}
+
+impl SegmentOutput {
+    fn open(
+        path: &Path,
+        codec: ffmpeg::Codec,
+        encoder: &codec::encoder::Video,
+        input_time_base: Rational,
+    ) -> Result<Self, EncoderError> {
+        let mut context = format::output(path)?;
+        let mut stream = context.add_stream(codec)?;
+        let stream_index = stream.index();
+        stream.set_time_base(input_time_base);
+        stream.set_parameters(encoder);
+        drop(stream);
+
+        let mut options = Dictionary::new();
+        // 初始 moov 在打开文件时写入，每个编码包都完成一个独立 fragment。
+        // 不依赖编码器的 GOP 行为，异常退出时已完成 fragment 无需最终 trailer 即可读取。
+        options.set("movflags", "+frag_every_frame+empty_moov+default_base_moof");
+        context.write_header_with(options)?;
+        let time_base = context
+            .stream(stream_index)
+            .ok_or(ffmpeg::Error::StreamNotFound)?
+            .time_base();
+
+        Ok(Self {
+            context,
+            stream_index,
+            time_base,
+            first_pts: None,
+        })
+    }
+
+    fn write_packet(
+        &mut self,
+        mut packet: Packet,
+        input_time_base: Rational,
+    ) -> Result<(), EncoderError> {
+        let first_pts = *self
+            .first_pts
+            .get_or_insert_with(|| packet.pts().or(packet.dts()).unwrap_or(0));
+        packet.set_pts(packet.pts().map(|pts| pts - first_pts));
+        packet.set_dts(packet.dts().map(|dts| dts - first_pts));
+        packet.set_stream(self.stream_index);
+        packet.rescale_ts(input_time_base, self.time_base);
+        packet.write_interleaved(&mut self.context)?;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), EncoderError> {
+        self.context.write_trailer()?;
+        Ok(())
+    }
+}
+
 pub struct FfmpegEncoder {
     encoder: codec::encoder::Video,
-    output: format::context::Output,
+    codec: ffmpeg::Codec,
+    candidate: &'static EncoderCandidate,
+    encoder_config: EncoderConfig,
+    global_header: bool,
+    output: SegmentOutput,
     scaler: ScalingContext,
     width: u32,
     height: u32,
     frame_len: usize,
-    stream_index: usize,
     input_time_base: Rational,
-    output_time_base: Rational,
+    started_at: Instant,
     next_pts: i64,
+    output_dir: PathBuf,
+    segment_duration_ms: i64,
+    next_segment_at: i64,
+    segment_paths: Vec<PathBuf>,
 }
 
 impl FfmpegEncoder {
     pub fn new(config: EncoderConfig) -> Result<Self, EncoderError> {
         let frame_len = validate_config(&config)?;
         ensure_ffmpeg_init().map_err(EncoderError::Initialization)?;
+        fs::create_dir_all(&config.output_dir).map_err(|source| EncoderError::CreateOutputDir {
+            path: config.output_dir.clone(),
+            source,
+        })?;
 
-        if let Some(parent) = config
-            .output
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            fs::create_dir_all(parent).map_err(|source| EncoderError::CreateOutputDir {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-
-        let mut output = format::output(&config.output)?;
-        let global_header = output
+        let first_path = segment_path(&config.output_dir, 1);
+        // 在打开编码器前确定 MP4 是否要求 extradata 放在全局头部。
+        let probe_output = format::output(&first_path)?;
+        let global_header = probe_output
             .format()
             .flags()
             .contains(format::Flags::GLOBAL_HEADER);
-        let input_time_base = Rational(1, config.fps as i32);
+        drop(probe_output);
 
-        // 优先使用预热探测到的候选，失败（如运行中 GPU 掉线）再走完整探测链。
         let probed = detect_candidate();
         let mut opened = None;
         for candidate in std::iter::once(probed).chain(
@@ -140,7 +208,7 @@ impl FfmpegEncoder {
                 .iter()
                 .filter(|candidate| !std::ptr::eq(*candidate, probed)),
         ) {
-            match open_candidate(candidate, &config, input_time_base, global_header) {
+            match open_candidate(candidate, &config, TIMESTAMP_TIME_BASE, global_header) {
                 Ok((codec, encoder)) => {
                     eprintln!("录制编码器：{}", candidate.name);
                     opened = Some((candidate, codec, encoder));
@@ -155,52 +223,71 @@ impl FfmpegEncoder {
             return Err(EncoderError::EncoderUnavailable);
         };
 
-        let mut stream = output.add_stream(codec)?;
-        let stream_index = stream.index();
-        stream.set_time_base(input_time_base);
-        stream.set_parameters(&encoder);
-        drop(stream);
-
-        let mut mux_options = Dictionary::new();
-        mux_options.set("movflags", "+faststart");
-        output.write_header_with(mux_options)?;
-        let output_time_base = output
-            .stream(stream_index)
-            .ok_or(ffmpeg::Error::StreamNotFound)?
-            .time_base();
+        let output = SegmentOutput::open(&first_path, codec, &encoder, TIMESTAMP_TIME_BASE)?;
         let scaler = ScalingContext::get(
             format::Pixel::RGB24,
             config.width,
             config.height,
-            candidate.pixel_format,
+            encoder.format(),
             config.width,
             config.height,
             ScalingFlags::BILINEAR,
         )?;
+        let segment_duration_ms =
+            i64::try_from(config.segment_duration.as_millis()).unwrap_or(i64::MAX);
 
         Ok(Self {
             encoder,
+            codec,
+            candidate,
+            encoder_config: config.clone(),
+            global_header,
             output,
             scaler,
             width: config.width,
             height: config.height,
             frame_len,
-            stream_index,
-            input_time_base,
-            output_time_base,
+            input_time_base: TIMESTAMP_TIME_BASE,
+            started_at: Instant::now(),
             next_pts: 0,
+            output_dir: config.output_dir,
+            segment_duration_ms,
+            next_segment_at: segment_duration_ms,
+            segment_paths: vec![first_path],
         })
+    }
+
+    pub fn segment_count(&self) -> usize {
+        self.segment_paths.len()
+    }
+
+    fn rotate_encoder(&mut self) -> Result<(), EncoderError> {
+        self.encoder.send_eof()?;
+        self.drain_packets()?;
+        self.output.finish()?;
+
+        // 部分硬编会忽略 GOP/输入帧关键帧标记。重建编码上下文可确保新段首包是关键帧；
+        // 采集与编码线程都保持运行，只有封装和编码上下文在分段边界重建。
+        let (_, next_encoder) = open_candidate(
+            self.candidate,
+            &self.encoder_config,
+            self.input_time_base,
+            self.global_header,
+        )?;
+        let next_path = segment_path(&self.output_dir, self.segment_paths.len() + 1);
+        let next_output =
+            SegmentOutput::open(&next_path, self.codec, &next_encoder, self.input_time_base)?;
+        self.encoder = next_encoder;
+        self.output = next_output;
+        self.segment_paths.push(next_path);
+        Ok(())
     }
 
     fn drain_packets(&mut self) -> Result<(), EncoderError> {
         loop {
             let mut packet = Packet::empty();
             match self.encoder.receive_packet(&mut packet) {
-                Ok(()) => {
-                    packet.set_stream(self.stream_index);
-                    packet.rescale_ts(self.input_time_base, self.output_time_base);
-                    packet.write_interleaved(&mut self.output)?;
-                }
+                Ok(()) => self.output.write_packet(packet, self.input_time_base)?,
                 Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::ffi::EAGAIN => break,
                 Err(ffmpeg::Error::Eof) => break,
                 Err(error) => return Err(error.into()),
@@ -211,7 +298,7 @@ impl FfmpegEncoder {
 }
 
 impl VideoEncoder for FfmpegEncoder {
-    fn write_rgb24(&mut self, rgb: &[u8]) -> Result<(), EncoderError> {
+    fn write_rgb24(&mut self, rgb: &[u8], captured_at: Instant) -> Result<(), EncoderError> {
         validate_frame_length(rgb.len(), self.frame_len)?;
 
         let mut input = frame::Video::new(format::Pixel::RGB24, self.width, self.height);
@@ -227,8 +314,17 @@ impl VideoEncoder for FfmpegEncoder {
 
         let mut converted = frame::Video::empty();
         self.scaler.run(&input, &mut converted)?;
-        converted.set_pts(Some(self.next_pts));
-        self.next_pts += 1;
+        // 按采集时刻而不是成功编码的帧数计时：丢帧只造成画面停顿，不压缩录像时长。
+        let elapsed_ms = captured_at
+            .saturating_duration_since(self.started_at)
+            .as_millis() as i64;
+        let pts = elapsed_ms.max(self.next_pts);
+        if self.next_pts > 0 && pts >= self.next_segment_at {
+            self.rotate_encoder()?;
+            self.next_segment_at = pts.saturating_add(self.segment_duration_ms);
+        }
+        converted.set_pts(Some(pts));
+        self.next_pts = pts.saturating_add(1);
         self.encoder.send_frame(&converted)?;
         self.drain_packets()
     }
@@ -236,7 +332,7 @@ impl VideoEncoder for FfmpegEncoder {
     fn finish(mut self: Box<Self>) -> Result<(), EncoderError> {
         self.encoder.send_eof()?;
         self.drain_packets()?;
-        self.output.write_trailer()?;
+        self.output.finish()?;
         Ok(())
     }
 }
@@ -258,10 +354,11 @@ fn detect_candidate() -> &'static EncoderCandidate {
             width: 128,
             height: 128,
             fps: 30,
-            output: PathBuf::new(),
+            output_dir: PathBuf::new(),
+            segment_duration: DEFAULT_SEGMENT_DURATION,
         };
         for candidate in ENCODER_CANDIDATES {
-            if open_candidate(candidate, &config, Rational(1, 30), false).is_ok() {
+            if open_candidate(candidate, &config, TIMESTAMP_TIME_BASE, false).is_ok() {
                 eprintln!("H.264 编码器探测结果：{}", candidate.name);
                 return candidate;
             }
@@ -301,6 +398,10 @@ fn open_candidate(
     Ok((codec, encoder))
 }
 
+fn segment_path(output_dir: &Path, index: usize) -> PathBuf {
+    output_dir.join(format!("segment-{index:04}.mp4"))
+}
+
 fn validate_config(config: &EncoderConfig) -> Result<usize, EncoderError> {
     if config.width == 0 || config.height == 0 {
         return Err(EncoderError::InvalidConfig(
@@ -315,6 +416,11 @@ fn validate_config(config: &EncoderConfig) -> Result<usize, EncoderError> {
     if config.fps == 0 || config.fps > i32::MAX as u32 {
         return Err(EncoderError::InvalidConfig(
             "fps must be between 1 and i32::MAX".to_owned(),
+        ));
+    }
+    if config.segment_duration.is_zero() {
+        return Err(EncoderError::InvalidConfig(
+            "segment duration must be greater than zero".to_owned(),
         ));
     }
 
@@ -338,6 +444,7 @@ fn validate_frame_length(actual: usize, expected: usize) -> Result<(), EncoderEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ffmpeg::media;
 
     fn config() -> EncoderConfig {
         EncoderConfig {
@@ -345,9 +452,36 @@ mod tests {
             width: 128,
             height: 128,
             fps: 30,
-            output: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("target/test-output/synthetic.mp4"),
+            output_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target/test-output/synthetic-fmp4"),
+            segment_duration: DEFAULT_SEGMENT_DURATION,
         }
+    }
+
+    fn synthetic_frame(frame_len: usize, frame_index: u8) -> Vec<u8> {
+        (0..frame_len)
+            .map(|index| {
+                let channel = (index % 3) as u8;
+                frame_index.wrapping_mul(13).wrapping_add(channel * 47)
+            })
+            .collect()
+    }
+
+    fn assert_readable_h264(path: &Path) {
+        let input = format::input(path).unwrap();
+        let stream = input
+            .streams()
+            .best(media::Type::Video)
+            .expect("MP4 must contain a video stream");
+        let decoder = codec::context::Context::from_parameters(stream.parameters())
+            .unwrap()
+            .decoder()
+            .video()
+            .unwrap();
+        assert_eq!(decoder.id(), codec::Id::H264);
+        assert_eq!(decoder.width(), 128);
+        assert_eq!(decoder.height(), 128);
+        assert!(fs::metadata(path).unwrap().len() > 0);
     }
 
     #[test]
@@ -370,7 +504,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_dimensions_and_frame_rate() {
+    fn rejects_invalid_dimensions_frame_rate_and_segment_duration() {
         for invalid in [
             EncoderConfig {
                 width: 0,
@@ -381,6 +515,10 @@ mod tests {
                 ..config()
             },
             EncoderConfig { fps: 0, ..config() },
+            EncoderConfig {
+                segment_duration: Duration::ZERO,
+                ..config()
+            },
         ] {
             assert!(matches!(
                 validate_config(&invalid),
@@ -390,37 +528,92 @@ mod tests {
     }
 
     #[test]
-    fn writes_readable_h264_mp4() {
+    fn writes_readable_fragmented_h264_mp4() {
         let config = config();
-        if let Some(parent) = config.output.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        let mut encoder = FfmpegEncoder::new(config.clone()).unwrap();
+        let _ = fs::remove_dir_all(&config.output_dir);
         let frame_len = expected_frame_len(&config).unwrap();
+        let mut encoder = FfmpegEncoder::new(config.clone()).unwrap();
+        let started_at = encoder.started_at;
         for frame_index in 0..12u8 {
-            let rgb = (0..frame_len)
-                .map(|index| {
-                    let channel = (index % 3) as u8;
-                    frame_index.wrapping_mul(13).wrapping_add(channel * 47)
-                })
-                .collect::<Vec<_>>();
-            encoder.write_rgb24(&rgb).unwrap();
+            let rgb = synthetic_frame(frame_len, frame_index);
+            let captured_at = started_at + Duration::from_millis(frame_index as u64 * 1000 / 30);
+            encoder.write_rgb24(&rgb, captured_at).unwrap();
         }
+        assert_eq!(encoder.segment_count(), 1);
+        let path = encoder.segment_paths[0].clone();
+        Box::new(encoder).finish().unwrap();
+        assert_readable_h264(&path);
+    }
+
+    #[test]
+    fn fragmented_file_is_readable_without_final_trailer() {
+        let config = EncoderConfig {
+            output_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target/test-output/unfinished-fmp4"),
+            ..config()
+        };
+        let _ = fs::remove_dir_all(&config.output_dir);
+        let frame_len = expected_frame_len(&config).unwrap();
+        let mut encoder = FfmpegEncoder::new(config).unwrap();
+        let started_at = encoder.started_at;
+        for frame_index in 0..12u8 {
+            let rgb = synthetic_frame(frame_len, frame_index);
+            let captured_at = started_at + Duration::from_millis(frame_index as u64 * 1000 / 30);
+            encoder.write_rgb24(&rgb, captured_at).unwrap();
+        }
+        let path = encoder.segment_paths[0].clone();
+        // 不调用 finish/write_trailer，模拟进程在录制中途退出后的文件状态。
+        drop(encoder);
+
+        assert_readable_h264(&path);
+        let mut input = format::input(&path).unwrap();
+        let video_index = input.streams().best(media::Type::Video).unwrap().index();
+        let packet_count = input
+            .packets()
+            .filter(|(stream, _)| stream.index() == video_index)
+            .count();
+        assert!(packet_count > 0, "completed fragments must remain readable");
+    }
+
+    #[test]
+    fn rotates_at_keyframes_and_rebases_each_segment() {
+        let config = EncoderConfig {
+            output_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target/test-output/rotating-fmp4"),
+            segment_duration: Duration::from_secs(1),
+            ..config()
+        };
+        let _ = fs::remove_dir_all(&config.output_dir);
+        let frame_len = expected_frame_len(&config).unwrap();
+        let mut encoder = FfmpegEncoder::new(config).unwrap();
+        let started_at = encoder.started_at;
+        // 第 31 帧达到分段时长，旧段收尾后由新编码上下文写入新段。
+        for frame_index in 0..60u8 {
+            let rgb = synthetic_frame(frame_len, frame_index);
+            encoder
+                .write_rgb24(
+                    &rgb,
+                    started_at + Duration::from_millis(frame_index as u64 * 1000 / 30),
+                )
+                .unwrap();
+        }
+        assert_eq!(encoder.segment_count(), 2);
+        let paths = encoder.segment_paths.clone();
         Box::new(encoder).finish().unwrap();
 
-        let input = format::input(&config.output).unwrap();
-        let stream = input
-            .streams()
-            .best(ffmpeg::media::Type::Video)
-            .expect("MP4 must contain a video stream");
-        let decoder = codec::context::Context::from_parameters(stream.parameters())
-            .unwrap()
-            .decoder()
-            .video()
-            .unwrap();
-        assert_eq!(decoder.id(), codec::Id::H264);
-        assert_eq!(decoder.width(), config.width);
-        assert_eq!(decoder.height(), config.height);
-        assert!(fs::metadata(&config.output).unwrap().len() > 0);
+        for path in paths {
+            assert_readable_h264(&path);
+            let mut input = format::input(&path).unwrap();
+            let video_index = input.streams().best(media::Type::Video).unwrap().index();
+            let first_packet = input
+                .packets()
+                .find_map(|(stream, packet)| (stream.index() == video_index).then_some(packet))
+                .expect("segment must contain a video packet");
+            assert!(
+                first_packet.is_key(),
+                "each segment must start with a keyframe"
+            );
+            assert_eq!(first_packet.pts(), Some(0));
+        }
     }
 }

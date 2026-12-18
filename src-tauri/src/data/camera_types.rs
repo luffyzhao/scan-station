@@ -76,7 +76,7 @@ pub struct OpenCameraRequest {
     pub width: u32,
     #[serde(default = "default_height")]
     pub height: u32,
-    /// RTSP 下作为录制时间戳基准帧率。
+    /// RTSP 下作为编码器的帧率参数，录像时间戳使用实际采集时刻。
     #[serde(default = "default_fps")]
     pub fps: u32,
 }
@@ -178,10 +178,12 @@ impl CameraStatus {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordingResult {
+    /// 本次录制目录，内部包含一个或多个独立可播放的 fMP4 分段。
     pub path: PathBuf,
     pub encoded_frames: u64,
     pub dropped_frames: u64,
     pub duration_ms: u64,
+    pub segment_count: u64,
 }
 
 impl RecordingResult {
@@ -191,6 +193,7 @@ impl RecordingResult {
             encoded_frames: 0,
             dropped_frames: 0,
             duration_ms: 0,
+            segment_count: 1,
         }
     }
 }

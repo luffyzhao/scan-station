@@ -14,6 +14,11 @@ pub(super) const ENCODER_QUEUE_SIZE: usize = 8;
 
 pub(super) type CommandResponse = Sender<Result<RecordingResult, String>>;
 
+pub(super) struct EncoderFrame {
+    pub data: Arc<[u8]>,
+    pub captured_at: Instant,
+}
+
 /// 发往常驻编码线程的命令。
 pub(super) enum EncoderCommand {
     Start {
@@ -42,7 +47,7 @@ struct ActiveEncoder {
 }
 
 pub(super) fn run_resident_encoder(
-    frame_rx: Receiver<Arc<[u8]>>,
+    frame_rx: Receiver<EncoderFrame>,
     command_rx: Receiver<EncoderCommand>,
     shared: Arc<RecordingShared>,
     status: SharedStatus,
@@ -55,7 +60,7 @@ pub(super) fn run_resident_encoder(
             recv(frame_rx) -> message => {
                 let Ok(frame) = message else { break };
                 let Some(recording) = active.as_mut() else { continue };
-                match recording.encoder.write_rgb24(&frame) {
+                match recording.encoder.write_rgb24(&frame.data, frame.captured_at) {
                     Ok(()) => {
                         recording.encoded_frames += 1;
                         shared
@@ -83,7 +88,7 @@ pub(super) fn run_resident_encoder(
                             let _ = response.send(Err("已经在录制中".into()));
                             continue;
                         }
-                        let path = config.output.clone();
+                        let path = config.output_dir.clone();
                         match FfmpegEncoder::new(config) {
                             Ok(encoder) => {
                                 shared.encoded_frames.store(0, Ordering::Relaxed);
@@ -128,7 +133,7 @@ pub(super) fn run_resident_encoder(
                             if drain_error.is_some() {
                                 continue;
                             }
-                            match recording.encoder.write_rgb24(&frame) {
+                            match recording.encoder.write_rgb24(&frame.data, frame.captured_at) {
                                 Ok(()) => recording.encoded_frames += 1,
                                 Err(error) => drain_error = Some(error.to_string()),
                             }
@@ -158,6 +163,7 @@ fn finish_active(
     write_error: Option<String>,
 ) -> Result<RecordingResult, String> {
     let dropped = dropped_frames.load(Ordering::Relaxed);
+    let segment_count = recording.encoder.segment_count() as u64;
     let finish_result = Box::new(recording.encoder)
         .finish()
         .map_err(|error| format!("完成 MP4 封装失败：{error}"));
@@ -171,6 +177,7 @@ fn finish_active(
         encoded_frames: recording.encoded_frames,
         dropped_frames: dropped.saturating_sub(recording.dropped_at_start),
         duration_ms: recording.started_at.elapsed().as_millis() as u64,
+        segment_count,
     };
     if let Ok(mut current) = status.write() {
         current.encoded_frames = result.encoded_frames;
@@ -187,8 +194,8 @@ fn finish_active(
     outcome.map(|()| result)
 }
 
-pub(super) fn recording_file_name(timestamp_ms: u64) -> String {
-    format!("recording-{timestamp_ms}.mp4")
+pub(super) fn recording_directory_name(timestamp_ms: u64) -> String {
+    format!("recording-{timestamp_ms}")
 }
 
 pub(super) fn now_millis() -> Result<u64, String> {
@@ -203,7 +210,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recording_name_is_mp4_and_contains_timestamp() {
-        assert_eq!(recording_file_name(1234), "recording-1234.mp4");
+    fn recording_name_is_timestamped_directory() {
+        assert_eq!(recording_directory_name(1234), "recording-1234");
     }
 }

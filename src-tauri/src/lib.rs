@@ -30,7 +30,10 @@ pub fn run() {
             let preview_hub = PreviewHub::start(config.preview_width)
                 .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
             app.manage(preview_hub.clone());
-            app.manage(ManagedCamera::new(CameraManager::new(output_dir, preview_hub)));
+            app.manage(ManagedCamera::new(CameraManager::new(
+                output_dir,
+                preview_hub,
+            )));
             app.manage(ManagedInit::default());
             app.manage(ManagedModelPool::default());
             // 上传线程常驻：与监听启停无关，退出时才 drain。

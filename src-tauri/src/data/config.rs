@@ -75,7 +75,6 @@ const fn default_true() -> bool {
     true
 }
 
-
 const fn default_tts_speed() -> f32 {
     1.0
 }

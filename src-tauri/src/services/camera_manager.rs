@@ -35,7 +35,12 @@ impl CameraManager {
         if self.session.is_some() {
             return Err("已有摄像头在运行，请先关闭".into());
         }
-        match CameraSession::open(app, &request, Arc::clone(&self.status), self.preview_hub.clone()) {
+        match CameraSession::open(
+            app,
+            &request,
+            Arc::clone(&self.status),
+            self.preview_hub.clone(),
+        ) {
             Ok(session) => {
                 let status = session.status();
                 self.session = Some(session);

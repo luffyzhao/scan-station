@@ -80,7 +80,11 @@ fn copy_ffmpeg_dlls() {
                 // 应用正在运行时 target/debug 里的 DLL 会被占用（Windows os error 32）。
                 // 旧 DLL 通常就是同一份，跳过即可；其它错误仍按构建失败处理。
                 if error.kind() == ErrorKind::PermissionDenied || error.raw_os_error() == Some(32) {
-                    eprintln!("DLL 被占用，跳过复制 {} -> {}", source.display(), target.display());
+                    eprintln!(
+                        "DLL 被占用，跳过复制 {} -> {}",
+                        source.display(),
+                        target.display()
+                    );
                     continue;
                 }
                 panic!("failed to copy {}: {error}", source.display());

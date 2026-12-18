@@ -387,7 +387,8 @@ mod tests {
         assert_eq!(payload["eventId"], "e1-r9000");
 
         // 重投成功：新 event_id 写 success 不撞 UNIQUE。
-        db.append_history(&history("e1-r9000", "success", 9001)).unwrap();
+        db.append_history(&history("e1-r9000", "success", 9001))
+            .unwrap();
         assert!(db.has_success("ABC123").unwrap());
     }
 

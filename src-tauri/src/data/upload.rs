@@ -381,8 +381,15 @@ mod tests {
 
     #[test]
     fn request_body_matches_contract() {
-        let mut candidate =
-            UploadCandidate::new("ABC123".into(), "Code128".into(), 17, 0.92, 1920, 1080, [640.0, 220.0, 180.0, 60.0]);
+        let mut candidate = UploadCandidate::new(
+            "ABC123".into(),
+            "Code128".into(),
+            17,
+            0.92,
+            1920,
+            1080,
+            [640.0, 220.0, 180.0, 60.0],
+        );
         candidate.source = "camera".into();
         candidate.device_name = Some("Integrated Camera".into());
         let body = candidate.request_body();

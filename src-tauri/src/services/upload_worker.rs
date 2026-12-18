@@ -79,7 +79,15 @@ impl ManagedUpload {
             thread::Builder::new()
                 .name("upload-worker".into())
                 .spawn(move || {
-                    run(db_path, worker_config, data_rx, control_rx, url, stats, voice);
+                    run(
+                        db_path,
+                        worker_config,
+                        data_rx,
+                        control_rx,
+                        url,
+                        stats,
+                        voice,
+                    );
                 })
                 .map_err(|error| eprintln!("启动上传线程失败：{error}（上传功能已降级）"))
                 .ok()
@@ -140,12 +148,7 @@ impl ManagedUpload {
 impl UploadShared {
     fn shutdown(&self) {
         let _ = self.control_tx.try_send(UploadControl::Shutdown);
-        let Some(join) = self
-            .worker
-            .lock()
-            .ok()
-            .and_then(|mut handle| handle.take())
-        else {
+        let Some(join) = self.worker.lock().ok().and_then(|mut handle| handle.take()) else {
             return;
         };
         let (done_tx, done_rx) = bounded::<()>(1);
@@ -324,12 +327,16 @@ fn post_without_queue(
         return;
     }
     let payload = candidate.request_body();
-    match post(url, &config.token, &payload, &candidate.text, config.timeout_ms) {
+    match post(
+        url,
+        &config.token,
+        &payload,
+        &candidate.text,
+        config.timeout_ms,
+    ) {
         PostOutcome::Success { body, .. } => {
             stats.uploaded.fetch_add(1, Ordering::Relaxed);
-            stats
-                .last_upload_at
-                .store(now_unix_ms(), Ordering::Relaxed);
+            stats.last_upload_at.store(now_unix_ms(), Ordering::Relaxed);
             let parsed = parse_response(&body);
             apply_parsed(&parsed, stats, voice);
         }
@@ -473,18 +480,19 @@ fn process_job(
     match post(url, &config.token, &payload, text, config.timeout_ms) {
         // 成功边界：HTTP 2xx 即投递成功，业务 status=error 只影响展示与播报。
         PostOutcome::Success { http_status, body } => {
-            if let Err(error) =
-                db.append_history(&make_history("success", Some(http_status), Some(body.clone()), None))
-            {
+            if let Err(error) = db.append_history(&make_history(
+                "success",
+                Some(http_status),
+                Some(body.clone()),
+                None,
+            )) {
                 note_db_failure(stats, &error);
             }
             if let Err(error) = db.delete_job(job.seq) {
                 note_db_failure(stats, &error);
             }
             stats.uploaded.fetch_add(1, Ordering::Relaxed);
-            stats
-                .last_upload_at
-                .store(now_unix_ms(), Ordering::Relaxed);
+            stats.last_upload_at.store(now_unix_ms(), Ordering::Relaxed);
             stats.set_last_error(None);
             let parsed = parse_response(&body);
             apply_parsed(&parsed, stats, voice);
@@ -596,7 +604,14 @@ fn run(
                 continue;
             }
             handle_candidate(
-                candidate, &mut db, &db_path, &config, &url, &stats, &voice, &mut backlog,
+                candidate,
+                &mut db,
+                &db_path,
+                &config,
+                &url,
+                &stats,
+                &voice,
+                &mut backlog,
             );
         }
         // fail-closed 暂存：DB 恢复后先补入队再消费。
@@ -604,7 +619,14 @@ fn run(
             let buffered = std::mem::take(&mut backlog);
             for candidate in buffered {
                 handle_candidate(
-                    candidate, &mut db, &db_path, &config, &url, &stats, &voice, &mut backlog,
+                    candidate,
+                    &mut db,
+                    &db_path,
+                    &config,
+                    &url,
+                    &stats,
+                    &voice,
+                    &mut backlog,
                 );
             }
         }
@@ -638,7 +660,14 @@ fn run(
                 continue;
             }
             handle_candidate(
-                candidate, &mut db, &db_path, &config, &url, &stats, &voice, &mut backlog,
+                candidate,
+                &mut db,
+                &db_path,
+                &config,
+                &url,
+                &stats,
+                &voice,
+                &mut backlog,
             );
         }
     }
@@ -746,7 +775,10 @@ mod tests {
         );
         // 幂等键是 Base64(text)。
         assert!(head.iter().any(|line| {
-            line.eq_ignore_ascii_case(&format!("idempotency-key: {}", idempotency_header("ABC123")))
+            line.eq_ignore_ascii_case(&format!(
+                "idempotency-key: {}",
+                idempotency_header("ABC123")
+            ))
         }));
         // body 原文送达。
         assert!(head.iter().any(|line| line.contains(r#""text":"ABC123""#)));

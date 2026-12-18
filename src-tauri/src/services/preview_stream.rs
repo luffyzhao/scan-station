@@ -63,8 +63,8 @@ impl PreviewHub {
     /// 绑定 127.0.0.1 随机端口并启动接受线程，应用生命周期内只调用一次。
     /// `preview_width` 为 0 时不缩放，直接按采集分辨率编码。
     pub fn start(preview_width: u32) -> Result<Self, String> {
-        let listener =
-            TcpListener::bind("127.0.0.1:0").map_err(|error| format!("启动预览流服务失败：{error}"))?;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|error| format!("启动预览流服务失败：{error}"))?;
         let port = listener
             .local_addr()
             .map_err(|error| format!("读取预览流服务端口失败：{error}"))?
@@ -147,11 +147,11 @@ fn serve_client(mut stream: TcpStream, shared: Arc<Shared>) {
                     last_seq = slot.seq;
                     break frame;
                 }
-                let (guard, timeout) =
-                    match shared.changed.wait_timeout(slot, CLIENT_IDLE_TIMEOUT) {
-                        Ok(pair) => pair,
-                        Err(_) => return,
-                    };
+                let (guard, timeout) = match shared.changed.wait_timeout(slot, CLIENT_IDLE_TIMEOUT)
+                {
+                    Ok(pair) => pair,
+                    Err(_) => return,
+                };
                 slot = guard;
                 // 长时间无新帧（摄像头已关）主动断开，前端 <img> 结束加载。
                 if timeout.timed_out() {
@@ -165,8 +165,10 @@ fn serve_client(mut stream: TcpStream, shared: Arc<Shared>) {
             // 编码失败跳过这一帧，等下一帧再试，不断开连接。
             continue;
         };
-        let part_header =
-            format!("--{BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", jpeg.len());
+        let part_header = format!(
+            "--{BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+            jpeg.len()
+        );
         if stream.write_all(part_header.as_bytes()).is_err()
             || stream.write_all(&jpeg).is_err()
             || stream.write_all(b"\r\n").is_err()
@@ -195,23 +197,25 @@ impl FrameEncoder {
 
     /// 编码一帧；失败时打日志并返回 None，由调用方跳过该帧。
     fn encode(&mut self, frame: &RawFrame) -> Option<Vec<u8>> {
-        let (target_width, target_height) = target_dims(frame.width, frame.height, self.preview_width);
+        let (target_width, target_height) =
+            target_dims(frame.width, frame.height, self.preview_width);
         let pixels: &[u8] = &frame.rgb;
         let scaled;
-        let (jpeg_width, jpeg_height, jpeg_pixels) = if (target_width, target_height) != (frame.width, frame.height) {
-            match self.downscale(frame, target_width, target_height) {
-                Ok(image) => {
-                    scaled = image;
-                    (target_width, target_height, scaled.as_raw().as_slice())
+        let (jpeg_width, jpeg_height, jpeg_pixels) =
+            if (target_width, target_height) != (frame.width, frame.height) {
+                match self.downscale(frame, target_width, target_height) {
+                    Ok(image) => {
+                        scaled = image;
+                        (target_width, target_height, scaled.as_raw().as_slice())
+                    }
+                    Err(error) => {
+                        eprintln!("缩放预览帧失败：{error}");
+                        return None;
+                    }
                 }
-                Err(error) => {
-                    eprintln!("缩放预览帧失败：{error}");
-                    return None;
-                }
-            }
-        } else {
-            (frame.width, frame.height, pixels)
-        };
+            } else {
+                (frame.width, frame.height, pixels)
+            };
 
         let mut jpeg = Vec::with_capacity(jpeg_width as usize * jpeg_height as usize / 2);
         let mut encoder = JpegEncoder::new_with_quality(&mut jpeg, JPEG_QUALITY);

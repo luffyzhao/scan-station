@@ -128,11 +128,9 @@ fn run_sherpa(rx: Receiver<String>, model_dir: String, sid: i32, speed: f32) {
         ..Default::default()
     };
     for text in rx {
-        let Some(audio) = tts.generate_with_config(
-            &text,
-            &generation,
-            None::<fn(&[f32], f32) -> bool>,
-        ) else {
+        let Some(audio) =
+            tts.generate_with_config(&text, &generation, None::<fn(&[f32], f32) -> bool>)
+        else {
             eprintln!("TTS 合成失败，跳过本次播报");
             continue;
         };

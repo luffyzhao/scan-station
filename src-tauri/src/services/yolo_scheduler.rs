@@ -247,7 +247,12 @@ mod tests {
             scheduler.check(later + Duration::from_secs(2), true, None, false);
         }
         assert!(matches!(
-            scheduler.check(later + Duration::from_secs(20), false, Some("relocate"), false),
+            scheduler.check(
+                later + Duration::from_secs(20),
+                false,
+                Some("relocate"),
+                false
+            ),
             Gate::Run("relocate")
         ));
     }

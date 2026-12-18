@@ -3,6 +3,7 @@
 
 pub mod camera;
 pub mod init;
+pub mod logs;
 pub mod monitor;
 pub mod upload;
 

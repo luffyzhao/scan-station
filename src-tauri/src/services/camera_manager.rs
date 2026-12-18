@@ -30,24 +30,28 @@ pub struct CameraManager {
     channels: RwLock<HashMap<String, Arc<ChannelHandle>>>,
     /// 本机设备占用覆盖正在打开与已打开会话，避免并发 open 竞态。
     claims: Mutex<HashMap<String, CameraSource>>,
+    recorder_mutation: Mutex<()>,
     output_dir: PathBuf,
     preview_hub: PreviewHub,
 }
 
 impl CameraManager {
-    pub fn new(output_dir: PathBuf, preview_hub: PreviewHub) -> Self {
+    pub fn new(output_dir: PathBuf, preview_hub: PreviewHub, recorder_ids: &[String]) -> Self {
         let manager = Self {
             channels: RwLock::new(HashMap::new()),
             claims: Mutex::new(HashMap::new()),
+            recorder_mutation: Mutex::new(()),
             output_dir,
             preview_hub,
         };
         manager
             .register_channel("a", CameraRole::Monitor)
             .expect("默认监听通道注册失败");
-        manager
-            .register_channel("b", CameraRole::Recorder)
-            .expect("默认录制通道注册失败");
+        for channel_id in recorder_ids {
+            manager
+                .register_channel(channel_id, CameraRole::Recorder)
+                .unwrap_or_else(|error| panic!("录制通道 {channel_id} 注册失败：{error}"));
+        }
         manager
     }
 
@@ -72,6 +76,51 @@ impl CameraManager {
                 operation: Mutex::new(()),
             }),
         );
+        Ok(())
+    }
+
+    /// 串行分配并注册录制通道；b…z 用完后使用 recorder-27 等稳定 ID。
+    pub fn add_recorder(&self) -> Result<String, String> {
+        let _mutation = self
+            .recorder_mutation
+            .lock()
+            .map_err(|_| "录制源管理锁已损坏".to_string())?;
+        let existing = self
+            .channels
+            .read()
+            .map_err(|_| "通道注册表锁已损坏".to_string())?
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut sequence = 2u32;
+        let channel_id = loop {
+            let candidate = if sequence <= 26 {
+                char::from_u32(96 + sequence).unwrap().to_string()
+            } else {
+                format!("recorder-{sequence}")
+            };
+            if !existing.contains(&candidate) {
+                break candidate;
+            }
+            sequence += 1;
+        };
+        self.register_channel(&channel_id, CameraRole::Recorder)?;
+        Ok(channel_id)
+    }
+
+    /// 先收尾并关闭会话，再移除状态与预览帧槽；监听通道不可通过此接口删除。
+    pub fn remove_recorder(&self, channel_id: &str) -> Result<(), String> {
+        let _mutation = self
+            .recorder_mutation
+            .lock()
+            .map_err(|_| "录制源管理锁已损坏".to_string())?;
+        self.require_role(channel_id, CameraRole::Recorder)?;
+        self.close(channel_id)?;
+        self.channels
+            .write()
+            .map_err(|_| "通道注册表锁已损坏".to_string())?
+            .remove(channel_id);
+        self.preview_hub.unregister_channel(channel_id);
         Ok(())
     }
 
@@ -217,7 +266,7 @@ impl CameraManager {
             .unwrap_or_default();
         for channel_id in ids {
             if let Err(error) = self.close(&channel_id) {
-                eprintln!("关闭通道 {channel_id} 失败：{error}");
+                tracing::error!("关闭通道 {channel_id} 失败：{error}");
             }
         }
     }
@@ -350,7 +399,11 @@ mod tests {
     use super::*;
 
     fn manager() -> CameraManager {
-        CameraManager::new(PathBuf::from("."), PreviewHub::start(0).unwrap())
+        CameraManager::new(
+            PathBuf::from("."),
+            PreviewHub::start(0).unwrap(),
+            &["b".to_string()],
+        )
     }
 
     #[test]
@@ -374,6 +427,28 @@ mod tests {
         assert_eq!(status.channel_id, "record-c");
         assert_eq!(status.role, CameraRole::Recorder);
         assert_eq!(manager.statuses().len(), 3);
+    }
+
+    #[test]
+    fn recorder_add_and_remove_update_status_and_preview_registration() {
+        let manager = manager();
+        let id = manager.add_recorder().unwrap();
+        assert_eq!(id, "c");
+        assert_eq!(manager.statuses().len(), 3);
+        assert!(manager.preview_hub.url(&id).is_ok());
+
+        manager.remove_recorder(&id).unwrap();
+        assert_eq!(manager.statuses().len(), 2);
+        assert!(manager.status(&id).is_err());
+        assert!(manager.preview_hub.url(&id).is_err());
+        assert_eq!(manager.add_recorder().unwrap(), "c");
+    }
+
+    #[test]
+    fn recorder_removal_rejects_monitor_channel() {
+        let manager = manager();
+        assert!(manager.remove_recorder("a").is_err());
+        assert_eq!(manager.status("a").unwrap().role, CameraRole::Monitor);
     }
 
     #[test]

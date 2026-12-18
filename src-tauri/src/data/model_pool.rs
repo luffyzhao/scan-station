@@ -85,7 +85,7 @@ impl ManagedModelPool {
         let (model, active) = match load(&path, request, preferred) {
             Ok(model) => (model, preferred),
             Err(gpu_error) if preferred == InferenceDevice::Cuda(0) => {
-                eprintln!("CUDA 推理加载失败，回退 CPU 推理：{gpu_error}");
+                tracing::warn!("CUDA 推理加载失败，回退 CPU 推理：{gpu_error}");
                 (
                     load(&path, request, InferenceDevice::Cpu)?,
                     InferenceDevice::Cpu,

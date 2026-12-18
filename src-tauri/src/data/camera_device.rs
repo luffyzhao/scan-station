@@ -73,7 +73,7 @@ pub fn requested_format(
     // nokhwa 的 Closest 会先匹配 FrameFormat；摄像头不支持 MJPEG 时会直接失败。
     // 因此先从设备真实格式中选取，再使用 Exact，查询失败时才交给后端选择默认格式。
     let selected = native_compatible_formats(index)
-        .map_err(|error| eprintln!("{error}，将使用摄像头默认格式"))
+        .map_err(|error| tracing::warn!("{error}，将使用摄像头默认格式"))
         .ok()
         .and_then(|formats| select_best_format(&formats, request));
 

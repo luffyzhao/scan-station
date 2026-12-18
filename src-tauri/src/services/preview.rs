@@ -27,6 +27,6 @@ pub(super) fn publish_preview(
         captured_at_ms: now_millis().unwrap_or_default(),
     };
     if let Err(error) = app.emit("camera-preview", event) {
-        eprintln!("发送预览元数据失败：{error}");
+        tracing::error!("发送预览元数据失败：{error}");
     }
 }

@@ -41,6 +41,7 @@ impl Clone for RawFrame {
 struct Slot {
     seq: u64,
     frame: Option<RawFrame>,
+    closed: bool,
 }
 
 #[derive(Default)]
@@ -93,10 +94,10 @@ impl PreviewHub {
                                 .name("mjpeg-client".into())
                                 .spawn(move || serve_client(stream, client_shared))
                             {
-                                eprintln!("启动预览流客户端线程失败：{error}");
+                                tracing::error!("启动预览流客户端线程失败：{error}");
                             }
                         }
-                        Err(error) => eprintln!("接受预览流连接失败：{error}"),
+                        Err(error) => tracing::error!("接受预览流连接失败：{error}"),
                     }
                 }
             })
@@ -125,6 +126,21 @@ impl PreviewHub {
         Ok(())
     }
 
+    /// 注销通道并唤醒现有客户端，让旧连接立即结束而不是继续等待新帧。
+    pub fn unregister_channel(&self, channel_id: &str) {
+        if let Some(shared) = self.shared.channel(channel_id)
+            && let Ok(mut slot) = shared.slot.lock()
+        {
+            slot.closed = true;
+            slot.frame = None;
+            slot.seq = slot.seq.wrapping_add(1);
+            shared.changed.notify_all();
+        }
+        if let Ok(mut channels) = self.shared.channels.write() {
+            channels.remove(channel_id);
+        }
+    }
+
     pub fn url(&self, channel_id: &str) -> Result<String, String> {
         if self.shared.channel(channel_id).is_none() {
             return Err(format!("预览通道 {channel_id} 未注册"));
@@ -150,10 +166,13 @@ impl PreviewHub {
     /// 每通道只保留最新帧；一路发布不会唤醒或覆盖另一路客户端。
     pub fn publish(&self, channel_id: &str, rgb: Arc<[u8]>, width: u32, height: u32) {
         let Some(shared) = self.shared.channel(channel_id) else {
-            eprintln!("预览通道 {channel_id} 未注册，丢弃发布");
+            tracing::error!("预览通道 {channel_id} 未注册，丢弃发布");
             return;
         };
         if let Ok(mut slot) = shared.slot.lock() {
+            if slot.closed {
+                return;
+            }
             slot.seq += 1;
             slot.frame = Some(RawFrame { rgb, width, height });
             shared.changed.notify_all();
@@ -226,6 +245,9 @@ fn serve_client(mut stream: TcpStream, shared: Arc<Shared>) {
                 return;
             };
             loop {
+                if slot.closed {
+                    return;
+                }
                 if slot.seq != last_seq
                     && let Some(frame) = slot.frame.clone()
                 {
@@ -291,7 +313,7 @@ impl FrameEncoder {
                         (target_width, target_height, scaled.as_raw().as_slice())
                     }
                     Err(error) => {
-                        eprintln!("缩放预览帧失败：{error}");
+                        tracing::error!("缩放预览帧失败：{error}");
                         return None;
                     }
                 }
@@ -307,7 +329,7 @@ impl FrameEncoder {
             jpeg_height,
             image::ExtendedColorType::Rgb8,
         ) {
-            eprintln!("编码预览帧失败：{error}");
+            tracing::error!("编码预览帧失败：{error}");
             return None;
         }
         Some(jpeg)
@@ -530,6 +552,19 @@ mod tests {
     }
 
     #[test]
+    fn unregister_closes_slot_and_rejects_new_connections() {
+        let hub = PreviewHub::start(0).unwrap();
+        let mut client = connect(&hub, "b");
+        hub.publish("b", solid_frame(127), 8, 8);
+        read_first_jpeg(&mut client);
+
+        hub.unregister_channel("b");
+        assert!(hub.url("b").is_err());
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).unwrap();
+    }
+
+    #[test]
     fn target_dims_only_scales_down_and_preserves_zero_as_unscaled() {
         assert_eq!(target_dims(1920, 1080, 0), (1920, 1080));
         assert_eq!(target_dims(1920, 1080, 1280), (1280, 720));
@@ -561,7 +596,7 @@ mod tests {
                 .unwrap();
             decode_total += started.elapsed();
         }
-        eprintln!("nv12->rgb 1080p 平均: {:?}", decode_total / rounds);
+        tracing::debug!("nv12->rgb 1080p 平均: {:?}", decode_total / rounds);
 
         let frame = RawFrame {
             rgb: Arc::from(rgb.into_boxed_slice()),
@@ -571,7 +606,7 @@ mod tests {
         let mut encoder = FrameEncoder::new(1280);
         let started = Instant::now();
         let jpeg = encoder.encode(&frame).unwrap();
-        eprintln!(
+        tracing::debug!(
             "缩放+JPEG 1080p->1280x720: {:?}（{} KB）",
             started.elapsed(),
             jpeg.len() / 1024

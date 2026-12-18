@@ -319,7 +319,7 @@ impl UploadProducer {
             let dropped = self.stats.dropped.fetch_add(1, Ordering::Relaxed) + 1;
             // 队列满只告警不阻塞：首条与每 100 条记一次，避免刷日志。
             if dropped == 1 || dropped % 100 == 0 {
-                eprintln!("上传事件队列已满，候选事件累计丢弃 {dropped} 条");
+                tracing::warn!("上传事件队列已满，候选事件累计丢弃 {dropped} 条");
             }
         }
     }

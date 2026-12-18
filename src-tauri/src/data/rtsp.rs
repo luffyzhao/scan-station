@@ -106,7 +106,7 @@ impl RtspSession {
         if let Some(thread) = self.thread.take()
             && thread.join().is_err()
         {
-            eprintln!("RTSP 读取线程异常退出");
+            tracing::warn!("RTSP 读取线程异常退出");
         }
     }
 }
@@ -138,7 +138,7 @@ fn reader_loop(
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                eprintln!("RTSP 流结束，{delay:?} 后重连");
+                tracing::warn!("RTSP 流结束，{delay:?} 后重连");
             }
             Err(message) => {
                 if stop.load(Ordering::Relaxed) {
@@ -148,7 +148,7 @@ fn reader_loop(
                 if let Some(tx) = pending_info.take() {
                     let _ = tx.send(Err(message.clone()));
                 }
-                eprintln!("RTSP 中断：{message}，{delay:?} 后重连");
+                tracing::warn!("RTSP 中断：{message}，{delay:?} 后重连");
             }
         }
 
@@ -234,7 +234,7 @@ fn run_stream(
                     )
                     .map_err(|error| format!("创建 RGB24 缩放器失败：{error}"))?,
                 );
-                eprintln!("RTSP 出流：{}x{}", size.0, size.1);
+                tracing::info!("RTSP 出流：{}x{}", size.0, size.1);
             }
             let Some(active_scaler) = scaler.as_mut() else {
                 return Err("缩放器未初始化".into());

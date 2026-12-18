@@ -41,6 +41,10 @@ zedbar = { version = "0.7.0", default-features = false, features = ["image", "ea
 # 中文播报：sherpa-onnx 离线 TTS（模型路径由 config.json 指定），rodio 负责跨平台音频输出。
 sherpa-onnx = "2"
 rodio = "0.20"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "registry"] }
+tracing-appender = "0.2"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 # 平台专属依赖：仅 Windows 编译 cuda feature（会强制找 CUDA Toolkit，非 GPU 机器直接编译失败）。
 [target.'cfg(windows)'.dependencies]

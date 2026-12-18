@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import type { SourceDraft } from "../types";
 import { validRtspUrl, type WorkbenchContext } from "../composables/useCamera";
 import { useDialogFocus } from "../composables/useDialogFocus";
@@ -7,63 +7,51 @@ import { useDialogFocus } from "../composables/useDialogFocus";
 const props = defineProps<{ open: boolean; workbench: WorkbenchContext }>();
 const emit = defineEmits<{ close: [] }>();
 const root = ref<HTMLElement | null>(null);
-const activeChannel = ref("a");
-const drafts = reactive<Record<string, SourceDraft>>({});
+const draft = ref<SourceDraft>({ ...props.workbench.a.draft });
 const applying = ref(false);
 const applyError = ref("");
 
-function cloneDraft(draft: SourceDraft): SourceDraft {
-  return { ...draft };
-}
-function resetDrafts() {
-  for (const channel of props.workbench.channels) {
-    drafts[channel.channelId] = cloneDraft(channel.draft);
-  }
-  activeChannel.value = props.workbench.channels[0]?.channelId ?? "a";
-  applyError.value = "";
-}
 watch(
   () => props.open,
   (open) => {
-    if (open) resetDrafts();
+    if (!open) return;
+    draft.value = { ...props.workbench.a.draft };
+    applyError.value = "";
   },
   { immediate: true },
 );
 useDialogFocus(() => props.open, root, () => emit("close"));
 
-const current = computed(() => drafts[activeChannel.value]);
 const selectedDevice = computed(() =>
-  props.workbench.devices.value.find((device) => device.index === current.value?.deviceIndex),
+  props.workbench.devices.value.find((device) => device.index === draft.value.deviceIndex),
 );
 const formats = computed(() => selectedDevice.value?.formats ?? []);
-const rtspValid = computed(() => validRtspUrl(current.value?.rtspUrl ?? ""));
+const rtspValid = computed(() => validRtspUrl(draft.value.rtspUrl));
 
 function onDeviceChange() {
-  current.value.formatIndex = -1;
+  draft.value.formatIndex = -1;
 }
 function applySelectedFormat() {
-  const format = formats.value[current.value.formatIndex];
+  const format = formats.value[draft.value.formatIndex];
   if (!format) return;
-  current.value.width = format.width;
-  current.value.height = format.height;
-  current.value.fps = format.fps;
+  draft.value.width = format.width;
+  draft.value.height = format.height;
+  draft.value.fps = format.fps;
 }
 async function refreshDevices() {
   await props.workbench.refreshDevices();
   const devices = props.workbench.devices.value;
-  for (const draft of Object.values(drafts)) {
-    if (!devices.some((device) => device.index === draft.deviceIndex)) {
-      draft.deviceIndex = devices[0]?.index ?? -1;
-      draft.formatIndex = -1;
-    }
+  if (!devices.some((device) => device.index === draft.value.deviceIndex)) {
+    draft.value.deviceIndex = devices[0]?.index ?? -1;
+    draft.value.formatIndex = -1;
   }
 }
 async function apply() {
-  if (applying.value || !current.value) return;
+  if (applying.value) return;
   applying.value = true;
   applyError.value = "";
   try {
-    await props.workbench.applySource(activeChannel.value, cloneDraft(current.value));
+    await props.workbench.applySource("a", { ...draft.value });
     emit("close");
   } catch (error) {
     applyError.value = error instanceof Error ? error.message : String(error);
@@ -77,32 +65,23 @@ async function apply() {
   <div ref="root" class="ui-modal" :class="{ 'is-open': open }" role="dialog" aria-modal="true" aria-labelledby="msrc-title" :aria-hidden="!open" :inert="!open" @click.self="emit('close')">
     <div class="ui-modal-panel">
       <header class="ui-modal-head">
-        <div class="ui-modal-title"><span>01</span><h2 id="msrc-title">信号源</h2></div>
-        <button class="ui-modal-close" type="button" aria-label="关闭信号源设置" @click="emit('close')">×</button>
+        <div class="ui-modal-title"><span>01</span><h2 id="msrc-title">监听信号源</h2><b class="msrc-channel">CAM A</b></div>
+        <button class="ui-modal-close" type="button" aria-label="关闭监听信号源设置" @click="emit('close')">×</button>
       </header>
-      <div v-if="current" class="ui-modal-body">
-        <div class="ui-field">
-          <label>应用到</label>
-          <div class="ui-segmented" role="group" aria-label="目标摄像头">
-            <button v-for="(channel, index) in workbench.channels" :key="channel.channelId" type="button" :class="{ 'is-active': activeChannel === channel.channelId }" :aria-pressed="activeChannel === channel.channelId" :data-autofocus="index === 0 ? true : undefined" @click="activeChannel = channel.channelId; applyError = ''">
-              摄像头 {{ channel.channelId.toUpperCase() }} · {{ channel.role === 'monitor' ? '监听' : '录制' }}
-            </button>
-          </div>
-        </div>
-
+      <div class="ui-modal-body">
         <div class="ui-field">
           <label>信号源类型</label>
-          <div class="ui-segmented" role="group" aria-label="信号源类型">
-            <button type="button" :class="{ 'is-active': current.mode === 'device' }" :aria-pressed="current.mode === 'device'" @click="current.mode = 'device'">本机设备</button>
-            <button type="button" :class="{ 'is-active': current.mode === 'rtsp' }" :aria-pressed="current.mode === 'rtsp'" @click="current.mode = 'rtsp'">网络 RTSP</button>
+          <div class="ui-segmented" role="group" aria-label="监听信号源类型">
+            <button data-autofocus type="button" :class="{ 'is-active': draft.mode === 'device' }" :aria-pressed="draft.mode === 'device'" @click="draft.mode = 'device'">本机设备</button>
+            <button type="button" :class="{ 'is-active': draft.mode === 'rtsp' }" :aria-pressed="draft.mode === 'rtsp'" @click="draft.mode = 'rtsp'">网络 RTSP</button>
           </div>
         </div>
 
-        <template v-if="current.mode === 'device'">
+        <template v-if="draft.mode === 'device'">
           <div class="ui-field">
             <label for="msrc-device">摄像头设备</label>
             <div class="msrc-device-row">
-              <select id="msrc-device" v-model.number="current.deviceIndex" :disabled="workbench.refreshing.value" @change="onDeviceChange">
+              <select id="msrc-device" v-model.number="draft.deviceIndex" :disabled="workbench.refreshing.value" @change="onDeviceChange">
                 <option :value="-1" disabled>{{ workbench.devices.value.length ? "请选择设备" : "未发现摄像头设备" }}</option>
                 <option v-for="device in workbench.devices.value" :key="device.index" :value="device.index">{{ device.name }} · {{ device.backend }}</option>
               </select>
@@ -114,27 +93,27 @@ async function apply() {
           </div>
           <div class="ui-field">
             <label for="msrc-format">采集格式</label>
-            <select id="msrc-format" v-model.number="current.formatIndex" :disabled="!formats.length" @change="applySelectedFormat">
+            <select id="msrc-format" v-model.number="draft.formatIndex" :disabled="!formats.length" @change="applySelectedFormat">
               <option :value="-1">手动设置参数</option>
               <option v-for="(format, index) in formats" :key="`${format.width}-${format.height}-${format.fps}-${format.format}-${index}`" :value="index">{{ format.width }} × {{ format.height }} · {{ format.fps }} FPS · {{ format.format }}</option>
             </select>
           </div>
           <div class="msrc-params">
-            <div class="ui-field"><label for="msrc-w">宽度</label><div class="msrc-unit"><input id="msrc-w" v-model.number="current.width" type="number" min="16" max="7680" step="2" @input="current.formatIndex = -1"><span>px</span></div></div>
-            <div class="ui-field"><label for="msrc-h">高度</label><div class="msrc-unit"><input id="msrc-h" v-model.number="current.height" type="number" min="16" max="4320" step="2" @input="current.formatIndex = -1"><span>px</span></div></div>
-            <div class="ui-field"><label for="msrc-fps">帧率</label><div class="msrc-unit"><input id="msrc-fps" v-model.number="current.fps" type="number" min="1" max="120" step="1" @input="current.formatIndex = -1"><span>FPS</span></div></div>
+            <div class="ui-field"><label for="msrc-w">宽度</label><div class="msrc-unit"><input id="msrc-w" v-model.number="draft.width" type="number" min="16" max="7680" step="2" @input="draft.formatIndex = -1"><span>px</span></div></div>
+            <div class="ui-field"><label for="msrc-h">高度</label><div class="msrc-unit"><input id="msrc-h" v-model.number="draft.height" type="number" min="16" max="4320" step="2" @input="draft.formatIndex = -1"><span>px</span></div></div>
+            <div class="ui-field"><label for="msrc-fps">帧率</label><div class="msrc-unit"><input id="msrc-fps" v-model.number="draft.fps" type="number" min="1" max="120" step="1" @input="draft.formatIndex = -1"><span>FPS</span></div></div>
           </div>
         </template>
 
         <template v-else>
           <div class="ui-field">
             <label for="msrc-rtsp">RTSP 地址</label>
-            <input id="msrc-rtsp" v-model.trim="current.rtspUrl" type="text" inputmode="url" placeholder="rtsp://192.168.1.10:554/live" spellcheck="false" autocomplete="off">
-            <p class="ui-field-help" :class="{ 'is-warning': current.rtspUrl.length > 0 && !rtspValid }">{{ rtspValid || !current.rtspUrl ? "分辨率与帧率取自码流，强制 TCP 传输" : "需以 rtsp:// 或 rtsps:// 开头，不能包含空格" }}</p>
+            <input id="msrc-rtsp" v-model.trim="draft.rtspUrl" type="text" inputmode="url" placeholder="rtsp://192.168.1.10:554/live" spellcheck="false" autocomplete="off">
+            <p class="ui-field-help" :class="{ 'is-warning': draft.rtspUrl.length > 0 && !rtspValid }">{{ rtspValid || !draft.rtspUrl ? "分辨率与帧率取自码流，强制 TCP 传输" : "需以 rtsp:// 或 rtsps:// 开头，不能包含空格" }}</p>
           </div>
           <div class="ui-field">
-            <label for="msrc-rfps">录制帧率基准</label>
-            <div class="msrc-unit"><input id="msrc-rfps" v-model.number="current.fps" type="number" min="1" max="120" step="1"><span>FPS</span></div>
+            <label for="msrc-rfps">帧率基准</label>
+            <div class="msrc-unit"><input id="msrc-rfps" v-model.number="draft.fps" type="number" min="1" max="120" step="1"><span>FPS</span></div>
           </div>
         </template>
 
@@ -147,6 +126,7 @@ async function apply() {
 </template>
 
 <style scoped>
+.msrc-channel { padding: 2px 6px; background: var(--color-surface-2); color: var(--color-ink-2); font: 500 var(--text-xs)/1.4 var(--font-mono); }
 .msrc-params { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-2); }
 .msrc-unit { position: relative; }
 .msrc-unit input { padding-right: 32px; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }

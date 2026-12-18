@@ -359,7 +359,7 @@ mod tests {
     fn deskews_all_debug_rotation_images() {
         let input_dir = debug_rotation_dir();
         if !input_dir.is_dir() {
-            eprintln!("跳过真实图片测试，目录不存在：{}", input_dir.display());
+            tracing::debug!("跳过真实图片测试，目录不存在：{}", input_dir.display());
             return;
         }
         let output_dir = input_dir.join("corrected");
@@ -383,7 +383,7 @@ mod tests {
             .collect();
         paths.sort();
         if paths.is_empty() {
-            eprintln!(
+            tracing::debug!(
                 "跳过真实图片测试，目录中没有 PNG/JPEG：{}",
                 input_dir.display()
             );
@@ -399,7 +399,7 @@ mod tests {
                 .to_rgba8();
             let before = decode_text(&input);
             let Some(result) = deskew_by_min_area_rect(&input) else {
-                eprintln!("\n输入：{}\n未能提取最小外接矩形，跳过", path.display());
+                tracing::debug!("\n输入：{}\n未能提取最小外接矩形，跳过", path.display());
                 continue;
             };
             let after = decode_text(&result.image);
@@ -407,35 +407,35 @@ mod tests {
             let output = output_dir.join(path.file_name().unwrap());
             result.image.save(&output).unwrap();
 
-            eprintln!(
+            tracing::debug!(
                 "\n输入：{}（{}×{}）",
                 path.display(),
                 input.width(),
                 input.height()
             );
-            eprintln!("最小外接矩形：{:?}", result.rect);
+            tracing::debug!("最小外接矩形：{:?}", result.rect);
             match residual {
-                Some(residual) => eprintln!(
+                Some(residual) => tracing::debug!(
                     "检测倾角：{:.3}°，校正后残余倾角：{residual:.3}°",
                     result.angle_deg
                 ),
-                None => eprintln!("检测倾角：{:.3}°，校正图无法二次估角", result.angle_deg),
+                None => tracing::debug!("检测倾角：{:.3}°，校正图无法二次估角", result.angle_deg),
             }
-            eprintln!(
+            tracing::debug!(
                 "输出：{}（{}×{}）",
                 output.display(),
                 result.image.width(),
                 result.image.height()
             );
-            eprintln!("校正前解码：{before:?}");
-            eprintln!("校正后解码：{after:?}");
+            tracing::debug!("校正前解码：{before:?}");
+            tracing::debug!("校正后解码：{after:?}");
 
             assert!(result.angle_deg.is_finite());
             assert!(output.is_file());
             processed += 1;
             decoded += usize::from(!after.is_empty());
         }
-        eprintln!("\n批量完成：{processed}/{total} 张已输出，{decoded} 张校正后可解码");
+        tracing::debug!("\n批量完成：{processed}/{total} 张已输出，{decoded} 张校正后可解码");
         assert!(processed > 0, "目录中的真实图片都未能提取最小外接矩形");
     }
 
@@ -485,7 +485,7 @@ mod tests {
         );
         let input = DynamicImage::ImageRgb8(tilted).to_rgba8();
         let result = deskew_by_min_area_rect(&input).expect("竖向条码应能拟合矩形");
-        eprintln!(
+        tracing::debug!(
             "竖向合成图：{}×{}，矩形={:?}",
             input.width(),
             input.height(),

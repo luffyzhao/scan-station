@@ -6,6 +6,7 @@ pub mod camera_session;
 pub mod decode_debug;
 pub mod dedup;
 mod inference;
+pub mod logging;
 pub mod monitor_worker;
 mod preview;
 pub mod preview_stream;

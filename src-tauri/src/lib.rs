@@ -19,6 +19,11 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            let logs = services::logging::init(&app.handle())
+                .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+            let log_directory = logs.directory().to_path_buf();
+            app.manage(logs);
+            tracing::info!(path = %log_directory.display(), "日志系统已启动");
             let video_dir = app
                 .path()
                 .video_dir()
@@ -33,6 +38,7 @@ pub fn run() {
             app.manage(ManagedCamera::new(CameraManager::new(
                 output_dir,
                 preview_hub,
+                &config.recorder_ids,
             )));
             app.manage(ManagedInit::default());
             app.manage(ManagedModelPool::default());
@@ -64,11 +70,14 @@ pub fn run() {
             commands::camera::get_preview_stream_url,
             commands::camera::open_camera,
             commands::camera::close_camera,
+            commands::camera::add_recorder,
+            commands::camera::remove_recorder,
             commands::camera::start_recording,
             commands::camera::stop_recording,
             commands::camera::get_workbench_status,
             commands::monitor::start_monitoring,
             commands::monitor::stop_monitoring,
+            commands::logs::get_logs,
             commands::upload::save_upload_url,
             commands::upload::replay_dead_uploads,
         ])

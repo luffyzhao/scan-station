@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import RecordingPip from "./RecordingPip.vue";
 import type { BarcodeDetection } from "../types";
 import type { CameraChannelContext } from "../composables/useCamera";
 import type { MonitorContext } from "../composables/useMonitor";
@@ -8,12 +7,11 @@ import type { UploadContext } from "../composables/useUpload";
 
 const props = defineProps<{
   a: CameraChannelContext;
-  b: CameraChannelContext;
   monitor: MonitorContext;
   upload: UploadContext;
   alertText: string;
 }>();
-const emit = defineEmits<{ dismissAlert: [] }>();
+const emit = defineEmits<{ dismissAlert: []; openSource: [] }>();
 
 const { previewUrl, detections, status, cameraOpen, canOpen, busy, operation, frameText, previewTimestamp } = props.a;
 const { frameWidth, frameHeight, showScanWindow, monitorRunning, monitorStateText, monitorModeText, lastInferenceText } = props.monitor;
@@ -53,6 +51,10 @@ function labelAnchor(detection: BarcodeDetection): [number, number] {
 
 <template>
   <main class="stage-root" aria-label="实时预览">
+    <button class="stage-source" type="button" @click="emit('openSource')">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M14.5 4h-9a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2Z"/><path d="m16 10 5-3v10l-5-3"/></svg>
+      信号源
+    </button>
     <template v-if="previewUrl">
       <img class="stage-video" :src="previewUrl" alt="摄像头 A 实时预览">
       <div class="stage-shade" aria-hidden="true"></div>
@@ -101,7 +103,7 @@ function labelAnchor(detection: BarcodeDetection): [number, number] {
     <div v-else class="stage-empty">
       <span class="stage-empty-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M14.5 4h-9a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2Z"/><path d="m16 10 5-3v10l-5-3"/><circle cx="10" cy="10.5" r="2.5"/></svg></span>
       <h2>{{ cameraOpen ? "正在等待预览画面" : "预览尚未开启" }}</h2>
-      <p>{{ cameraOpen ? "采集链路已建立，收到首帧后自动显示。" : "点下方「摄像头 A」或顶栏「信号源」配置后开启。" }}</p>
+      <p>{{ cameraOpen ? "采集链路已建立，收到首帧后自动显示。" : "点下方「摄像头 A」或右上角「信号源」配置后开启。" }}</p>
     </div>
 
     <div v-if="alertText" class="stage-alert" role="alert">
@@ -125,8 +127,6 @@ function labelAnchor(detection: BarcodeDetection): [number, number] {
         <span class="stage-tp-text"><b>监听</b><i>{{ monitorStateText }}</i></span>
       </button>
     </div>
-
-    <RecordingPip :camera="b" />
   </main>
 </template>
 
@@ -141,6 +141,10 @@ function labelAnchor(detection: BarcodeDetection): [number, number] {
 .stage-metrics { left: 50%; transform: translateX(-50%); gap: var(--space-2h); pointer-events: none; }
 .stage-metrics span { display: inline-flex; align-items: baseline; gap: var(--space-1); color: var(--color-video-muted); }
 .stage-metrics b { color: var(--color-video-ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+.stage-source { position: absolute; z-index: 9; top: var(--space-4); right: var(--space-4); display: inline-flex; align-items: center; gap: var(--space-2); min-height: 32px; padding: 0 var(--space-2h); border: var(--border-w) solid hsl(0 0% 98% / 24%); background: var(--color-overlay); color: var(--color-video-ink); font-size: var(--text-xs); font-weight: 600; cursor: pointer; transition: border-color 180ms, background 180ms, color 180ms; }
+.stage-source:hover { border-color: var(--color-primary-bright); background: hsl(220 30% 12% / 92%); color: var(--color-primary-bright); }
+.stage-source:active { background: hsl(220 30% 18% / 92%); }
+.stage-source svg { width: 16px; height: 16px; }
 .stage-side { position: absolute; top: 64px; display: flex; flex-direction: column; gap: var(--space-2); max-width: 300px; pointer-events: none; }
 .stage-side-left { left: var(--space-4); }
 .stage-side-right { right: var(--space-4); align-items: flex-end; }

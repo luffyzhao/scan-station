@@ -61,7 +61,7 @@ impl CaptureSource {
         match self {
             Self::Native(camera) => {
                 if let Err(error) = camera.stop_stream() {
-                    eprintln!("停止摄像头采集失败：{error}");
+                    tracing::error!("停止摄像头采集失败：{error}");
                 }
             }
             Self::Network(session) => session.shutdown(),
@@ -125,7 +125,7 @@ fn open_source(
                 request.fps,
             );
             let label = camera.info().human_name();
-            eprintln!(
+            tracing::info!(
                 "{}（设备 {index}）打开：{width}x{height} @ {fps}fps，像素格式 {:?}",
                 channel_id,
                 format.format()
@@ -145,7 +145,7 @@ fn open_source(
             let height = session.height();
             let label = session.label().to_string();
             let fps = request.fps;
-            eprintln!(
+            tracing::info!(
                 "{} RTSP 出流：{width}x{height}，编码帧率参数 {fps}fps",
                 channel_id
             );
@@ -214,7 +214,7 @@ impl CameraSession {
             let encoder_dropped = Arc::clone(&dropped_frames);
             encoder_thread = Some(
                 thread::Builder::new()
-                    .name("video-encoder-b".into())
+                    .name(format!("video-encoder-{channel_id}"))
                     .spawn(move || {
                         run_resident_encoder(
                             frame_rx,
@@ -328,7 +328,7 @@ impl CameraSession {
         }
         // 先等 worker 处理完当前帧并确认停送，再让编码器 drain。
         if let Err(error) = self.set_recording_gate(false) {
-            eprintln!("{}停止送帧确认失败：{error}", self.channel_id);
+            tracing::error!("{}停止送帧确认失败：{error}", self.channel_id);
         }
         let (response, result) = bounded(1);
         self.encoder_command_tx
@@ -409,12 +409,12 @@ impl Drop for CameraSession {
         if let Some(worker) = self.worker.take()
             && worker.join().is_err()
         {
-            eprintln!("{}处理线程异常退出", self.channel_id);
+            tracing::error!("{}处理线程异常退出", self.channel_id);
         }
         if let Some(encoder) = self.encoder_thread.take()
             && encoder.join().is_err()
         {
-            eprintln!("{}编码线程异常退出", self.channel_id);
+            tracing::error!("{}编码线程异常退出", self.channel_id);
         }
     }
 }
@@ -510,7 +510,7 @@ fn run_worker(
                             .map(|current| current.detections.clone())
                             .unwrap_or_default();
                         if let Err(error) = app.emit("camera-detections", detections) {
-                            eprintln!("发送检测框事件失败：{error}");
+                            tracing::error!("发送检测框事件失败：{error}");
                         }
                     }
                     diag_preview += preview_started.elapsed();
@@ -533,7 +533,7 @@ fn run_worker(
 
                 diag_frames += 1;
                 if diag_since.elapsed() >= Duration::from_secs(2) {
-                    eprintln!(
+                    tracing::debug!(
                         "{} pipeline：{} 帧，平均 decode {:?}，窗口 preview {:?} / encode {:?}，累计丢弃 {}",
                         channel_id,
                         diag_frames,

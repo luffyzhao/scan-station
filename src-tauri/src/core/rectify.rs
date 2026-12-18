@@ -692,9 +692,9 @@ mod tests {
         let bin = binarize(&to_gray(&thumb));
         let (w, h) = bin.dimensions();
         let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
-        eprintln!("stripped size = {w}x{h}, tilt=+12deg");
+        tracing::debug!("stripped size = {w}x{h}, tilt=+12deg");
         for a in [-12.0f32, -8.0, -4.0, 0.0, 4.0, 8.0, 12.0] {
-            eprintln!(
+            tracing::debug!(
                 "a={a:+.0}  row_var={:.1}  col_var={:.1}",
                 projection_variance(&bin, cx, cy, a),
                 column_projection_variance(&bin, cx, cy, a)
@@ -743,7 +743,7 @@ mod tests {
         let rgba = to_rgba(&rotated);
         let out = rectify(&rgba, &RectifyOptions::default());
         let (w, h) = out.dimensions();
-        eprintln!(
+        tracing::debug!(
             "rectified = {w}x{h} (input {}x{})",
             rotated.width(),
             rotated.height()
@@ -767,7 +767,7 @@ mod tests {
             let thumb = make_thumb(&stripped, 600, 3000);
             let bin = binarize(&to_gray(&thumb));
             let angle = estimate_angle_robust(&bin, &RectifyOptions::default());
-            eprintln!("tilt={tilt:+.1}° -> estimated={angle:+.1}°");
+            tracing::debug!("tilt={tilt:+.1}° -> estimated={angle:+.1}°");
         }
     }
 }

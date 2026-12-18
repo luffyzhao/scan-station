@@ -49,7 +49,7 @@ pub fn start(config: &AppConfig) -> VoiceSink {
     {
         Ok(_) => VoiceSink { tx: Some(tx) },
         Err(error) => {
-            eprintln!("启动 TTS 线程失败：{error}（播报已禁用）");
+            tracing::error!("启动 TTS 线程失败：{error}（播报已禁用）");
             VoiceSink::disabled()
         }
     }
@@ -104,7 +104,7 @@ fn run_sherpa(rx: Receiver<String>, model_dir: String, sid: i32, speed: f32) {
     let tts = match OfflineTts::create(&config) {
         Some(tts) => tts,
         None => {
-            eprintln!(
+            tracing::error!(
                 "初始化 sherpa-onnx TTS 失败（播报已禁用）：检查模型目录 {}",
                 dir.display()
             );
@@ -114,11 +114,11 @@ fn run_sherpa(rx: Receiver<String>, model_dir: String, sid: i32, speed: f32) {
 
     // 音频输出设备：拿不到就静默降级。
     let Ok((_stream, handle)) = OutputStream::try_default() else {
-        eprintln!("打开音频输出设备失败（播报已禁用）");
+        tracing::error!("打开音频输出设备失败（播报已禁用）");
         return;
     };
     let Ok(sink) = Sink::try_new(&handle) else {
-        eprintln!("创建音频 Sink 失败（播报已禁用）");
+        tracing::error!("创建音频 Sink 失败（播报已禁用）");
         return;
     };
 
@@ -131,7 +131,7 @@ fn run_sherpa(rx: Receiver<String>, model_dir: String, sid: i32, speed: f32) {
         let Some(audio) =
             tts.generate_with_config(&text, &generation, None::<fn(&[f32], f32) -> bool>)
         else {
-            eprintln!("TTS 合成失败，跳过本次播报");
+            tracing::error!("TTS 合成失败，跳过本次播报");
             continue;
         };
         let sample_rate = audio.sample_rate();

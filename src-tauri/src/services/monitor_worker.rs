@@ -89,7 +89,7 @@ impl MonitorWorker {
         if let Some(join) = self.join.take()
             && join.join().is_err()
         {
-            eprintln!("条码监听线程异常退出");
+            tracing::error!("条码监听线程异常退出");
         }
     }
 }
@@ -121,7 +121,7 @@ fn run_inference(
     let names = match model.lock() {
         Ok(guard) => guard.names().clone(),
         Err(_) => {
-            eprintln!("条码监听：模型锁已损坏");
+            tracing::error!("条码监听：模型锁已损坏");
             return;
         }
     };

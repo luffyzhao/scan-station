@@ -1,12 +1,12 @@
 # Luffy Workstation
 
-Vue 3 + TypeScript + Tauri 2 双摄像头桌面应用。默认通道 `a` 负责实时预览、一维码监听与上传，通道 `b` 负责小窗预览与 H.264/fMP4 分段录制；两路均可独立选择本机设备或 RTSP，互不阻塞。状态采用 `channels[]` 列表和稳定 `channelId`/`role`，后端可注册额外录制通道，当前 V4 界面展示一个监听路和一个录制路。独立 YOLO 线程定位条码，zedbar 只解一维码；Track 管存在与位置，解码只更新内容与 ROI。
+Vue 3 + TypeScript + Tauri 2 多摄像头桌面应用。固定通道 `a` 负责实时预览、一维码监听与上传；录制源可动态添加/移除，每路都有独立的本机设备或 RTSP 配置、MJPEG 预览与 H.264/fMP4 分段录制。状态采用 `channels[]` 列表和稳定 `channelId`/`role`，录制源 ID 列表持久化在 `recorderIds`。独立 YOLO 线程定位条码，zedbar 只解一维码；Track 管存在与位置，解码只更新内容与 ROI。
 
 ## 界面截图
 
-| 主界面 | 检测记录 |
+| 主界面 | 运行日志 |
 | --- | --- |
-| ![主界面：预览 + 识别区 + 检测框叠加，左上监听 HUD、右上上传链路状态](./static/screenshots/main-live.png) | ![监听运行中，右侧检测记录抽屉按上报状态列出条码](./static/screenshots/monitor-records.png) |
+| ![主界面：预览 + 识别区 + 检测框叠加，左上监听 HUD、右上上传链路状态](./static/screenshots/main-live.png) | ![运行日志抽屉展示 tracing 日志](./static/screenshots/monitor-records.png) |
 
 | 信号源 | 上传设置 |
 | --- | --- |
@@ -64,6 +64,12 @@ worker 额外做一层连续重复抑制：记住上一次提交的条码文本�
 - **上传地址热更新**：监听面板的「上传地址」保存后立即生效，无需重启；已入队任务发往新地址。其余高级项（Token、超时、退避、容量等）只手改 `config.json`，重启生效。Token 走 `Authorization: Bearer`，绝不回前端、不进日志。
 - **统计**：已上报 / 失败 / 跳过 / 积压 / 死信并入 `get_workbench_status` 的 `upload` 字段随状态轮询刷新，监听面板实时展示。
 
+## 运行日志
+
+Rust 日志统一使用 `tracing`，同时输出到控制台和文件。文件位于应用日志目录（Windows 通常为 `%APPDATA%/com.luffy.luffy-workstation/logs`），按 `workstation-YYYY-MM-DD-NNN.log` 命名；每天自动切换日期，单文件达到 10 MiB 后递增序号，应用重启也会新建序号，避免多进程追加同一文件。
+
+顶栏「运行日志」抽屉通过 `get_logs(after)` 增量读取当前进程内存缓存，显示毫秒时间、级别、模块和消息；最多缓存 500 条，打开时每秒刷新，关闭时停止轮询。历史文件只落盘，不由前端直接读取。
+
 ## 配置
 
 配置持久化在应用配置目录下的 `config.json`：
@@ -74,6 +80,7 @@ worker 额外做一层连续重复抑制：记住上一次提交的条码文本�
 | `confidence`   | —                          | 检测置信度阈值                                                                        |
 | `iou`          | —                          | NMS IoU 阈值                                                                     |
 | `rtspUrls`      | `{}`                          | 按 `channelId` 保存各通道 RTSP 地址；旧 `rtspUrl` 自动迁移到 `a` |
+| `recorderIds` | `["b"]` | 持久化录制源 ID 列表；显式空数组表示不配置录制源 |
 | `previewWidth` | `1280`                     | MJPEG 预览宽度，`0` 为原图直出；启动时读取一次，改后重启生效                                            |
 | `uploadUrl`              | 空       | 上传地址，前端「上传地址」输入框回写；空 = 关闭上传，只接受 http/https                        |
 | `uploadTimeoutMs`        | `5000`   | 单次 POST 超时                                                                          |
@@ -203,11 +210,14 @@ pnpm tauri build
 | `get_preview_stream_url(channelId)` | 返回该通道的独立 MJPEG 流地址                         |
 | `open_camera(channelId,request)` | 打开指定通道，请求含 `source/width/height/fps`             |
 | `close_camera(channelId)` | 只关闭指定通道；录制中先收尾，再释放设备与线程                       |
+| `add_recorder` | 分配并注册下一个录制通道，持久化到 `recorderIds` |
+| `remove_recorder(channelId)` | 收尾并关闭指定录制源，注销预览与状态通道                     |
 | `start_recording(channelId)` | 在 recorder 通道开始 fMP4 分段录制，monitor 角色会被拒绝       |
 | `stop_recording(channelId)` | 完成封装并返回录制目录、段数、帧数、丢帧数和时长                   |
 | `get_workbench_status`   | 一次返回 `channels[]` 与全局 `upload` 聚合快照                  |
 | `start_monitoring(channelId)` | 在 monitor 通道按 config.json 启动监听，recorder 角色会被拒绝 |
 | `stop_monitoring(channelId)` | 停止指定监听通道并清空检测框                                |
+| `get_logs(after)` | 增量读取当前进程 tracing 日志，缓存环绕时返回 `reset` |
 | `save_upload_url(url)`   | 校验并回写上传地址到 config.json，热更新 worker；返回脱敏后的配置快照     |
 | `replay_dead_uploads`    | 手动重放死信任务（控制消息发给 upload-worker 串行执行）                 |
 
@@ -238,7 +248,7 @@ systemctl --user enable --now luffy-workstation.service
 
 ## 当前限制
 
-- 当前界面固定展示一个监听通道 `a` 和一个录制通道 `b`；后端支持按列表注册更多 recorder，但新增通道的配置与界面仍需扩展。仅录制视频，不包含音频。
+- 录制源仅保存 ID 列表与 RTSP 地址；本机设备编号和采集参数仍在当前会话草稿中。仅录制视频，不包含音频。
 - 条码监听只解一维码，不识别二维码。
 - 动态链接 FFmpeg（GPL 构建），DLL 随 MSI 安装，分发时需附带对应许可证文件。
 - 从设备真实格式中选择最接近请求的配置，同等条件下优先 MJPEG，再由 nokhwa 解码为 RGB24。

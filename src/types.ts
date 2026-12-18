@@ -129,6 +129,7 @@ export interface AppConfig {
   confidence: number;
   iou: number;
   rtspUrls: Record<string, string>;
+  recorderIds: string[];
   previewWidth: number;
   uploadUrl: string;
 }
@@ -154,7 +155,7 @@ export type Operation =
   | "monitor-start"
   | "monitor-stop";
 
-export type OverlayName = "" | "source" | "upload" | "records";
+export type OverlayName = "" | "source" | "recorders" | "upload" | "records";
 
 export interface ChannelSessionView {
   channelId: string;
@@ -170,14 +171,18 @@ export interface SessionStatus {
   channels: ChannelSessionView[];
 }
 
-export interface DetectionRecord {
-  id: number;
+export interface LogEntry {
+  seq: number;
+  timestampMs: number;
   time: string;
-  text: string | null;
-  format: string | null;
-  confidence: number;
-  ok: boolean;
-  error?: string | null;
+  level: "TRACE" | "DEBUG" | "INFO" | "WARN" | "ERROR";
+  target: string;
+  message: string;
+}
+
+export interface LogBatch {
+  entries: LogEntry[];
+  reset: boolean;
 }
 
 export const SESSION_STATUS_KEY: InjectionKey<Ref<SessionStatus>> = Symbol("session-status");

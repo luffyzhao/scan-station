@@ -89,7 +89,7 @@ impl ManagedUpload {
                         voice,
                     );
                 })
-                .map_err(|error| eprintln!("启动上传线程失败：{error}（上传功能已降级）"))
+                .map_err(|error| tracing::error!("启动上传线程失败：{error}（上传功能已降级）"))
                 .ok()
         };
         if worker.is_none() {
@@ -159,7 +159,7 @@ impl UploadShared {
                 let _ = done_tx.send(());
             });
         if done_rx.recv_timeout(Duration::from_secs(2)).is_err() {
-            eprintln!("上传线程退出超时（2s），剩余任务留在队列，下次启动恢复");
+            tracing::warn!("上传线程退出超时（2s），剩余任务留在队列，下次启动恢复");
         }
     }
 }
@@ -248,7 +248,7 @@ fn post(
 fn note_db_failure(stats: &UploadStats, error: &str) {
     stats.db_failures.fetch_add(1, Ordering::Relaxed);
     stats.set_last_error(Some(truncate_bytes(error, 200)));
-    eprintln!("上传数据库故障：{error}");
+    tracing::error!("上传数据库故障：{error}");
 }
 
 /// 连续重复抑制：与上一次提交的条码文本相同则丢弃，否则记住本次文本。
@@ -263,7 +263,7 @@ fn drop_if_consecutive_duplicate(
         let dropped = stats.dropped.fetch_add(1, Ordering::Relaxed) + 1;
         // 首条与每 100 条记一次，避免连续刷屏。用 {:?} 转义 GS1 控制字符。
         if dropped == 1 || dropped % 100 == 0 {
-            eprintln!("连续重复条码 {text:?}，丢弃候选事件（累计丢弃 {dropped} 条）");
+            tracing::warn!("连续重复条码 {text:?}，丢弃候选事件（累计丢弃 {dropped} 条）");
         }
         true
     } else {
@@ -298,7 +298,7 @@ fn try_reopen(db: &mut Option<UploadDb>, db_path: &Path, stats: &UploadStats) {
             }
             *db = Some(opened);
             stats.set_last_error(None);
-            eprintln!("上传数据库已恢复");
+            tracing::info!("上传数据库已恢复");
         }
         Err(error) => note_db_failure(stats, &error),
     }
@@ -307,7 +307,7 @@ fn try_reopen(db: &mut Option<UploadDb>, db_path: &Path, stats: &UploadStats) {
 fn apply_parsed(parsed: &ParsedResponse, stats: &UploadStats, voice: &VoiceSink) {
     if parsed.message.is_empty() && parsed.status.is_none() && parsed.tips.is_empty() {
         // 2xx 但响应体解析失败：仍算投递成功，记解析告警，不重试。
-        eprintln!("上传响应无法解析（视为投递成功）");
+        tracing::warn!("上传响应无法解析（视为投递成功）");
     }
     stats.set_response(parsed.status.clone(), parsed.tips.clone());
     if !parsed.message.is_empty() {
@@ -512,7 +512,7 @@ fn process_job(
                     note_db_failure(stats, &error);
                 }
                 stats.set_last_error(Some(reason.clone()));
-                eprintln!("上传重试耗尽转死信（{}）：{reason}", job.event_id);
+                tracing::error!("上传重试耗尽转死信（{}）：{reason}", job.event_id);
             } else {
                 let delay = retry_after_ms.unwrap_or_else(|| {
                     retry_delay_ms(config.retry_base_ms, config.retry_max_ms, attempts)
@@ -542,7 +542,7 @@ fn process_job(
             }
             stats.failed.fetch_add(1, Ordering::Relaxed);
             stats.set_last_error(Some(reason.clone()));
-            eprintln!("上传终态失败（{}）：{reason}", job.event_id);
+            tracing::error!("上传终态失败（{}）：{reason}", job.event_id);
         }
     }
     refresh_counts(Some(db), stats);
@@ -585,7 +585,7 @@ fn run(
                     Some(db) => match db.replay_dead(now_unix_ms()) {
                         Ok(count) => {
                             if count > 0 {
-                                eprintln!("已重放 {count} 条死信");
+                                tracing::info!("已重放 {count} 条死信");
                             }
                             refresh_counts(Some(db), &stats);
                         }
@@ -671,7 +671,7 @@ fn run(
             );
         }
     }
-    eprintln!("上传线程已退出，未完成任务留在队列，下次启动恢复");
+    tracing::info!("上传线程已退出，未完成任务留在队列，下次启动恢复");
 }
 
 #[cfg(test)]

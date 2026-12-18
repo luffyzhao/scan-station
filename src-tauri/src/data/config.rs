@@ -3,7 +3,7 @@
 //! 前端可分别回写 A/B 的 RTSP 地址与全局上传地址。
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -26,6 +26,9 @@ pub struct AppConfig {
     /// 各通道最近使用的 RTSP 地址，key 为稳定 channelId。
     #[serde(default)]
     pub rtsp_urls: HashMap<String, String>,
+    /// 持久化录制源列表；缺省迁移为单路 b，显式空数组表示全部移除。
+    #[serde(default = "default_recorder_ids")]
+    pub recorder_ids: Vec<String>,
     /// 仅用于读取旧版配置；迁移后不再序列化这些字段。
     #[serde(default, rename = "rtspUrl", skip_serializing)]
     legacy_rtsp_url: Option<String>,
@@ -78,6 +81,10 @@ pub struct AppConfig {
     pub tts_speed: f32,
 }
 
+fn default_recorder_ids() -> Vec<String> {
+    vec!["b".to_string()]
+}
+
 /// 预览默认宽度：1280 是清晰度与编码开销的折中，大屏用户可置 0 走原图直出。
 pub const fn default_preview_width() -> u32 {
     1280
@@ -122,6 +129,7 @@ impl Default for AppConfig {
             confidence: default_confidence(),
             iou: default_iou(),
             rtsp_urls: HashMap::new(),
+            recorder_ids: default_recorder_ids(),
             legacy_rtsp_url: None,
             legacy_rtsp_url_a: None,
             legacy_rtsp_url_b: None,
@@ -215,6 +223,19 @@ impl AppConfig {
     /// 把越界的数值字段收敛回默认值，返回是否发生过修正。
     pub fn normalize(&mut self) -> bool {
         let mut changed = self.migrate_legacy_rtsp();
+        let previous_recorders = self.recorder_ids.clone();
+        let mut recorder_ids = HashSet::new();
+        self.recorder_ids.retain(|id| {
+            id != "a"
+                && !id.is_empty()
+                && id
+                    .chars()
+                    .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+                && recorder_ids.insert(id.clone())
+        });
+        if self.recorder_ids != previous_recorders {
+            changed = true;
+        }
         if self.model_path.trim().is_empty() {
             self.model_path = default_model_path();
             changed = true;
@@ -310,6 +331,23 @@ mod tests {
         .unwrap();
         current.normalize();
         assert_eq!(current.rtsp_urls.get("a").unwrap(), "rtsp://current/live");
+    }
+
+    #[test]
+    fn recorder_ids_migrate_and_normalize_without_forcing_nonempty_list() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"rtspUrls":{}}"#).unwrap();
+        assert_eq!(legacy.recorder_ids, vec!["b"]);
+
+        let mut config: AppConfig =
+            serde_json::from_str(r#"{"recorderIds":["b","c","b","a","bad/id"],"rtspUrls":{}}"#)
+                .unwrap();
+        assert!(config.normalize());
+        assert_eq!(config.recorder_ids, vec!["b", "c"]);
+
+        let mut empty: AppConfig =
+            serde_json::from_str(r#"{"recorderIds":[],"rtspUrls":{}}"#).unwrap();
+        empty.normalize();
+        assert!(empty.recorder_ids.is_empty());
     }
 
     #[test]

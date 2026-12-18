@@ -210,12 +210,12 @@ impl FfmpegEncoder {
         ) {
             match open_candidate(candidate, &config, TIMESTAMP_TIME_BASE, global_header) {
                 Ok((codec, encoder)) => {
-                    eprintln!("录制编码器：{}", candidate.name);
+                    tracing::info!("录制编码器：{}", candidate.name);
                     opened = Some((candidate, codec, encoder));
                     break;
                 }
                 Err(error) => {
-                    eprintln!("H.264 编码器 {} 不可用：{error}", candidate.name);
+                    tracing::warn!("H.264 编码器 {} 不可用：{error}", candidate.name);
                 }
             }
         }
@@ -359,7 +359,7 @@ fn detect_candidate() -> &'static EncoderCandidate {
         };
         for candidate in ENCODER_CANDIDATES {
             if open_candidate(candidate, &config, TIMESTAMP_TIME_BASE, false).is_ok() {
-                eprintln!("H.264 编码器探测结果：{}", candidate.name);
+                tracing::info!("H.264 编码器探测结果：{}", candidate.name);
                 return candidate;
             }
         }

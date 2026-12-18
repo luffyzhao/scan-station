@@ -21,7 +21,7 @@ watch(
   <div ref="root" class="ui-modal" :class="{ 'is-open': open }" role="dialog" aria-modal="true" aria-labelledby="mupl-title" :aria-hidden="!open" :inert="!open" @click.self="emit('close')">
     <div class="ui-modal-panel">
       <header class="ui-modal-head">
-        <div class="ui-modal-title"><span>02</span><h2 id="mupl-title">上传设置</h2></div>
+        <div class="ui-modal-title"><span>03</span><h2 id="mupl-title">上传设置</h2></div>
         <button class="ui-modal-close" type="button" aria-label="关闭上传设置" @click="emit('close')">×</button>
       </header>
       <div class="ui-modal-body">

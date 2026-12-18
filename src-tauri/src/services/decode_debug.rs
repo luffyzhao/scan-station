@@ -27,11 +27,11 @@ pub(crate) fn debug_dir_from_env() -> Option<PathBuf> {
             let absolute = std::env::current_dir()
                 .map(|cwd| cwd.join(&dir))
                 .unwrap_or_else(|_| dir.clone());
-            eprintln!("条码调试图像保存目录：{}", absolute.display());
+            tracing::info!("条码调试图像保存目录：{}", absolute.display());
             Some(dir)
         }
         Err(error) => {
-            eprintln!("创建调试图像目录 {} 失败：{error}", dir.display());
+            tracing::error!("创建调试图像目录 {} 失败：{error}", dir.display());
             None
         }
     }
@@ -146,7 +146,7 @@ impl RoiDecoder {
         let path = dir.join(format!("{:05}_{name}.png", self.debug_seq));
         self.debug_seq += 1;
         if let Err(error) = image.save(&path) {
-            eprintln!("保存调试图像失败：{error}");
+            tracing::error!("保存调试图像失败：{error}");
         }
     }
 }

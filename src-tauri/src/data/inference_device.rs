@@ -36,7 +36,7 @@ fn has_nvidia_gpu() -> bool {
             .map(|output| output.status.success() && !output.stdout.is_empty())
             .unwrap_or(false);
         if !ok {
-            eprintln!("未检测到 NVIDIA GPU（nvidia-smi 不可用），推理走 CPU");
+            tracing::info!("未检测到 NVIDIA GPU（nvidia-smi 不可用），推理走 CPU");
         }
         ok
     })

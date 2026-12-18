@@ -54,9 +54,9 @@ function onHeaderMousedown(event: MouseEvent) {
     </div>
 
     <nav class="nav-actions" aria-label="设置与记录">
-      <button class="nav-btn" type="button" :disabled="booting" @click="emit('openOverlay', 'source')">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M14.5 4h-9a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2Z"/><path d="m16 10 5-3v10l-5-3"/></svg>
-        信号源
+      <button class="nav-btn" type="button" :disabled="booting" @click="emit('openOverlay', 'recorders')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="6" width="13" height="12"/><path d="m16 10 5-3v10l-5-3M7 3h10M7 21h6"/></svg>
+        录制源
       </button>
       <button class="nav-btn" type="button" :disabled="booting" @click="emit('openOverlay', 'upload')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 16V4m0 0 4 4m-4-4-4 4"/><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
@@ -64,7 +64,7 @@ function onHeaderMousedown(event: MouseEvent) {
       </button>
       <button class="nav-btn" type="button" :disabled="booting" @click="emit('openOverlay', 'records')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
-        检测记录
+        运行日志
       </button>
       <span class="nav-divider" aria-hidden="true"></span>
       <div class="nav-caption" role="group" aria-label="窗口控制">

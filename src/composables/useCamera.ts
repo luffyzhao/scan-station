@@ -1,4 +1,4 @@
-import { computed, onBeforeUnmount, onMounted, reactive, ref, type Ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, type Ref } from "vue";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { openPath } from "@tauri-apps/plugin-opener";
@@ -111,6 +111,7 @@ export function validateSourceDraft(draft: SourceDraft): string {
 function createChannel(
   channelId: string,
   role: CameraRole,
+  recorderIndex: number,
   snapshot: InitialSnapshot | undefined,
   devices: Ref<CameraDevice[]>,
   disposed: Ref<boolean>,
@@ -118,7 +119,7 @@ function createChannel(
   markMutation: () => void,
 ) {
   const cameras = snapshot?.cameras ?? [];
-  const preferredDevice = role === "monitor" ? cameras[0] : (cameras[1] ?? cameras[0]);
+  const preferredDevice = role === "monitor" ? cameras[0] : (cameras[recorderIndex + 1] ?? cameras[recorderIndex] ?? cameras[0]);
   const draft = reactive<SourceDraft>({
     mode: "device",
     deviceIndex: preferredDevice?.index ?? -1,
@@ -240,6 +241,9 @@ function createChannel(
     detections.value = [];
     if (role === "recorder") recordingResult.value = null;
     try {
+      if (source.kind === "rtsp") {
+        await invoke<void>("save_rtsp_url", { channelId, url: source.url });
+      }
       const streamUrl = await ensurePreviewStreamUrl();
       const current = await invoke<CameraStatus>("open_camera", {
         channelId,
@@ -387,6 +391,7 @@ function createChannel(
     recordingResult,
     openingPath,
     selectedDevice,
+    devices,
     formats,
     rtspUrlValid,
     canOpen,
@@ -424,9 +429,15 @@ export function useWorkbench(snapshot?: InitialSnapshot) {
   const markMutation = () => {
     stateRevision += 1;
   };
-  const a = createChannel("a", "monitor", snapshot, devices, disposed, recordingNow, markMutation);
-  const b = createChannel("b", "recorder", snapshot, devices, disposed, recordingNow, markMutation);
-  const channels = [a, b];
+  const a = createChannel("a", "monitor", 0, snapshot, devices, disposed, recordingNow, markMutation);
+  const recorderIds = snapshot?.config.recorderIds ?? ["b"];
+  const recorders = shallowRef<CameraChannelContext[]>(
+    recorderIds.map((channelId, index) =>
+      createChannel(channelId, "recorder", index, snapshot, devices, disposed, recordingNow, markMutation),
+    ),
+  );
+  const channels = computed(() => [a, ...recorders.value]);
+  const addingRecorder = ref(false);
 
   let statusTimer: number | undefined;
   let clockTimer: number | undefined;
@@ -442,7 +453,7 @@ export function useWorkbench(snapshot?: InitialSnapshot) {
       const list = await invoke<CameraDevice[]>("list_cameras");
       if (disposed.value) return;
       devices.value = list;
-      for (const channel of channels) {
+      for (const channel of channels.value) {
         if (!list.some((device) => device.index === channel.draft.deviceIndex)) {
           channel.draft.deviceIndex = list[0]?.index ?? -1;
           channel.draft.formatIndex = -1;
@@ -458,7 +469,7 @@ export function useWorkbench(snapshot?: InitialSnapshot) {
   async function applySource(channelId: string, next: SourceDraft) {
     const validation = validateSourceDraft(next);
     if (validation) throw new Error(validation);
-    const channel = channels.find((item) => item.channelId === channelId);
+    const channel = channels.value.find((item) => item.channelId === channelId);
     if (!channel) throw new Error(`通道 ${channelId} 不存在。`);
     if (next.mode === "device" && !devices.value.some((device) => device.index === next.deviceIndex)) {
       throw new Error("所选设备已不在设备列表中，请刷新后重新选择。");
@@ -473,6 +484,75 @@ export function useWorkbench(snapshot?: InitialSnapshot) {
     if (!disposed.value) Object.assign(channel.draft, normalized);
   }
 
+  function prepareChannel(channel: CameraChannelContext) {
+    void channel.ensurePreviewStreamUrl().then(() => channel.syncPreviewUrl()).catch((error) => {
+      if (!disposed.value) channel.errorMessage.value = `获取预览地址失败：${errorText(error)}`;
+    });
+  }
+
+  function localRecorderId(): string {
+    let sequence = 2;
+    let candidate = "b";
+    while (channels.value.some((channel) => channel.channelId === candidate)) {
+      sequence += 1;
+      candidate = sequence <= 26
+        ? String.fromCharCode(96 + sequence)
+        : `recorder-${sequence}`;
+    }
+    return candidate;
+  }
+
+  async function addRecorder(): Promise<string> {
+    if (addingRecorder.value) return "";
+    addingRecorder.value = true;
+    uiError.value = "";
+    markMutation();
+    try {
+      const channelId = isTauri()
+        ? await invoke<string>("add_recorder")
+        : localRecorderId();
+      if (disposed.value) return "";
+      const channel = createChannel(
+        channelId,
+        "recorder",
+        recorders.value.length,
+        snapshot,
+        devices,
+        disposed,
+        recordingNow,
+        markMutation,
+      );
+      recorders.value = [...recorders.value, channel];
+      if (isTauri()) prepareChannel(channel);
+      return channelId;
+    } catch (error) {
+      if (!disposed.value) uiError.value = `添加录制源失败：${errorText(error)}`;
+      throw error;
+    } finally {
+      addingRecorder.value = false;
+      markMutation();
+    }
+  }
+
+  async function removeRecorder(channelId: string) {
+    const channel = recorders.value.find((item) => item.channelId === channelId);
+    if (!channel) return;
+    uiError.value = "";
+    markMutation();
+    try {
+      if (isTauri()) await invoke<void>("remove_recorder", { channelId });
+      if (!disposed.value) {
+        recorders.value = recorders.value.filter((item) => item.channelId !== channelId);
+      }
+    } catch (error) {
+      if (!disposed.value) uiError.value = `移除录制源 ${channelId.toUpperCase()} 失败：${errorText(error)}`;
+      throw error;
+    } finally {
+      markMutation();
+      if (isTauri()) await pollStatus();
+    }
+  }
+
   async function pollStatus() {
     if (statusRequestInFlight || disposed.value) return;
     statusRequestInFlight = true;
@@ -483,7 +563,7 @@ export function useWorkbench(snapshot?: InitialSnapshot) {
       if (uiError.value.startsWith("获取状态失败：")) uiError.value = "";
       upload.value = current.upload;
       for (const next of current.channels) {
-        const channel = channels.find((item) => item.channelId === next.channelId);
+        const channel = channels.value.find((item) => item.channelId === next.channelId);
         // 命令进行中的乐观状态由命令返回值收敛，避免旧轮询把它覆盖回去。
         if (!channel || channel.busy.value) continue;
         channel.status.value = next;
@@ -500,7 +580,7 @@ export function useWorkbench(snapshot?: InitialSnapshot) {
   async function setupListeners() {
     try {
       const unlistenPreview = await listen<CameraPreview>("camera-preview", (event) => {
-        const channel = channels.find((item) => item.channelId === event.payload.channelId);
+        const channel = channels.value.find((item) => item.channelId === event.payload.channelId);
         if (!disposed.value && channel) {
           channel.previewCapturedAtMs.value = event.payload.capturedAtMs;
         }
@@ -525,10 +605,8 @@ export function useWorkbench(snapshot?: InitialSnapshot) {
     // 浏览器只做空状态和交互预览，不把“无 Tauri 后端”误报为设备故障。
     if (!isTauri()) return;
     void setupListeners();
-    for (const channel of channels) {
-      void channel.ensurePreviewStreamUrl().then(() => channel.syncPreviewUrl()).catch((error) => {
-        if (!disposed.value) channel.errorMessage.value = `获取预览地址失败：${errorText(error)}`;
-      });
+    for (const channel of channels.value) {
+      prepareChannel(channel);
     }
     if (devices.value.length === 0) void refreshDevices();
     void pollStatus();
@@ -550,18 +628,21 @@ export function useWorkbench(snapshot?: InitialSnapshot) {
 
   return {
     a,
-    b,
+    recorders,
     channels,
     devices,
     upload,
     uiError,
     refreshing,
+    addingRecorder,
     disposed,
     refreshDevices,
     applySource,
+    addRecorder,
+    removeRecorder,
   };
 }
 
-/** 保留旧函数名作为迁移入口，实际返回双通道工作台。 */
+/** 保留旧函数名作为迁移入口，实际返回单监听源与多录制源工作台。 */
 export const useCamera = useWorkbench;
 export type WorkbenchContext = ReturnType<typeof useWorkbench>;

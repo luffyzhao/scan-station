@@ -1,6 +1,6 @@
 # Luffy Workstation
 
-Vue 3 + TypeScript + Tauri 2 桌面应用。本机摄像头或 RTSP 网络摄像头做实时预览与 H.264/fMP4 分段录制，独立 YOLO 线程定位条码，zedbar 只解一维码。Track 管存在与位置，解码只更新内容与 ROI：成功后用 zedbar bounds 收紧，失败只放大 ROI 或请求重定位，不删 Track。
+Vue 3 + TypeScript + Tauri 2 双摄像头桌面应用。默认通道 `a` 负责实时预览、一维码监听与上传，通道 `b` 负责小窗预览与 H.264/fMP4 分段录制；两路均可独立选择本机设备或 RTSP，互不阻塞。状态采用 `channels[]` 列表和稳定 `channelId`/`role`，后端可注册额外录制通道，当前 V4 界面展示一个监听路和一个录制路。独立 YOLO 线程定位条码，zedbar 只解一维码；Track 管存在与位置，解码只更新内容与 ROI。
 
 ## 界面截图
 
@@ -16,16 +16,16 @@ Vue 3 + TypeScript + Tauri 2 桌面应用。本机摄像头或 RTSP 网络摄像
 
 ![摄像头采集与分发链路](./static/camera-pipeline.svg)
 
-采集回调只做 `try_send`，不解码：回调跑在设备采集线程上，NV12/YUYV → RGB24 是毫秒级 CPU 活，放进去会拖慢取帧并导致设备侧丢帧。解码收敛在 worker 一处，一帧只解一次，再以 `Arc<[u8]>` 共享给三条链路；复用的 RGB 缓冲也只由 worker 独占，零分配。这样下游不必区分信号源——RTSP 帧已在读取线程解好，worker 直接透传。
+每条通道的采集回调只做 `try_send`，不解码：回调跑在设备采集线程上，NV12/YUYV → RGB24 是毫秒级 CPU 活，放进去会拖慢取帧并导致设备侧丢帧。各通道 worker 独立把 RGB 解码收敛在一处，复用缓冲互不共享；RTSP 帧已在对应读取线程解好，worker 直接透传。
 
-三条下游各自独立线程、各自背压：预览约 5 fps 发布到帧槽（本地 `127.0.0.1` 随机端口的 MJPEG HTTP 流，前端 `<img>` 直连，缩放与 JPEG 编码在每个客户端自己的推送线程里完成，无人连接时不编码，`camera-preview` 事件只传尺寸/时间戳元数据）；录制走常驻 `video-encoder`，队列满说明编码跟不上，计为丢弃；YOLO 队列容量为 1，推理没取走上帧就丢本次采样，配合门控触发。检测框由 `camera-detections` 事件交给前端 SVG 叠加，预览流本身始终是纯画面，MP4 也不写入检测框。
+每路预览约 5 fps 发布到该 `channelId` 的独立帧槽（本地 `127.0.0.1` 随机端口，`/preview/{channelId}.mjpeg`），前端 `<img>` 直连；缩放与 JPEG 编码在每个客户端自己的推送线程里完成，无人连接时不编码。`camera-preview` 事件携带 `channelId`、尺寸和时间戳。只有 recorder 通道创建常驻 `video-encoder`；只有 monitor 通道向容量为 1 的 YOLO 队列提交采样。检测框由 A 的 `camera-detections` 事件交给前端 SVG 叠加，预览流本身始终是纯画面，MP4 也不写入检测框。
 
 RTSP 地址固定用 `rtsp_transport=tcp` 打开，读取线程带 interrupt callback 可立即打断，断线按 1→8 秒退避重连。分辨率取自码流，界面上的"录制帧率基准"只决定编码器的帧率参数，录像时间戳使用实际采集时刻。
 
 后端位于 `src-tauri/src`：
 
 - `commands/`：Tauri command 薄适配层。
-- `services/`：业务编排——`camera_session`（单信号源状态机）、`preview_stream`（MJPEG）、`recorder`、`bootstrap`（启动自检）、`monitor_worker` / `inference` / `roi_decoder` / `track_manager` / `yolo_scheduler` 等监听子系统。
+- `services/`：业务编排——`camera_manager`（通道注册与独立操作锁）、`camera_session`（单通道状态机）、`preview_stream`（按 channelId 分路 MJPEG）、`recorder`、`bootstrap`（启动自检）、`monitor_worker` / `inference` / `roi_decoder` / `track_manager` / `yolo_scheduler` 等监听子系统。
 - `data/`：设备枚举、配置与 DTO、RTSP 读取、模型池、编码器、帧与状态访问。
 - `core/`：Track 跟踪、ROI 纠偏与旋转等纯算法。
 
@@ -62,7 +62,7 @@ worker 额外做一层连续重复抑制：记住上一次提交的条码文本�
 - **端到端幂等**：请求头 `Idempotency-Key: base64(条码文本)`（文本可能含 GS1 控制字符，必须编码入头），客户端重试与服务端去重都靠它。
 - **响应展示**：回包 `message` 截断 50 字用 sherpa-onnx 离线 TTS 播报（VITS 中文模型，rodio 输出，独立线程，`voiceEnabled=false` 关闭）；`data`（`Record<string,string[]>`）各数组按 key 顺序收集为 tips（最多 5 条）显示在监听面板。
 - **上传地址热更新**：监听面板的「上传地址」保存后立即生效，无需重启；已入队任务发往新地址。其余高级项（Token、超时、退避、容量等）只手改 `config.json`，重启生效。Token 走 `Authorization: Bearer`，绝不回前端、不进日志。
-- **统计**：已上报 / 失败 / 跳过 / 积压 / 死信并入 `get_camera_status` 的 `upload` 字段随状态轮询刷新，监听面板实时展示。
+- **统计**：已上报 / 失败 / 跳过 / 积压 / 死信并入 `get_workbench_status` 的 `upload` 字段随状态轮询刷新，监听面板实时展示。
 
 ## 配置
 
@@ -73,7 +73,7 @@ worker 额外做一层连续重复抑制：记住上一次提交的条码文本�
 | `modelPath`    | `models/barcode-yolo.onnx` | 模型路径；相对路径依次从项目根、`models/`、`src-tauri` 查找，找不到时交给 ultralytics-inference 按官方模型名处理 |
 | `confidence`   | —                          | 检测置信度阈值                                                                        |
 | `iou`          | —                          | NMS IoU 阈值                                                                     |
-| `rtspUrl`      | 空                          | RTSP 地址，前端唯一回写字段                                                               |
+| `rtspUrls`      | `{}`                          | 按 `channelId` 保存各通道 RTSP 地址；旧 `rtspUrl` 自动迁移到 `a` |
 | `previewWidth` | `1280`                     | MJPEG 预览宽度，`0` 为原图直出；启动时读取一次，改后重启生效                                            |
 | `uploadUrl`              | 空       | 上传地址，前端「上传地址」输入框回写；空 = 关闭上传，只接受 http/https                        |
 | `uploadTimeoutMs`        | `5000`   | 单次 POST 超时                                                                          |
@@ -161,12 +161,12 @@ powershell -ExecutionPolicy Bypass -File scripts/setup-ffmpeg.ps1
 pnpm tauri dev
 ```
 
-页面支持刷新设备、选择采集格式、打开预览、开始/停止录制和打开录制目录。默认采集参数 `640x480 @ 30 FPS`，实际以摄像头返回格式为准，同等条件下优先 MJPEG 再由 nokhwa 解码为 RGB24。
+页面支持刷新设备、选择采集格式、打开预览、开始/停止录制和打开录制目录。A 默认请求 `1280×720 @ 30 FPS`，B 默认请求 `1920×1080 @ 30 FPS`，实际以摄像头返回格式为准，同等条件下优先 MJPEG 再由 nokhwa 解码为 RGB24。
 
-录像默认写入独立目录，每 30 分钟生成一个 fMP4 文件：
+录像按通道写入独立目录，避免多个 recorder 同时开始时互相覆盖；每 30 分钟生成一个 fMP4 文件：
 
 ```text
-视频/LuffyWorkstation/recordings/recording-<时间戳>/
+视频/LuffyWorkstation/recordings/recording-<channelId>-<时间戳>/
 ├─ segment-0001.mp4
 ├─ segment-0002.mp4
 └─ ...
@@ -196,22 +196,22 @@ pnpm tauri build
 | `initialize`             | 执行四步启动自检，返回告警与缓存快照                                   |
 | `is_initialized`         | 查询自检是否完成                                             |
 | `get_initial_snapshot`   | 取回自检阶段缓存的配置与设备列表                                     |
-| `save_rtsp_url`          | 回写 RTSP 地址到 config.json                              |
+| `save_rtsp_url(channelId,url)` | 回写指定通道的 RTSP 地址到 `rtspUrls` |
 | `finish_initialization`  | 解除初始化门闩（单窗口架构；失败后"跳过检查"也走这里）                    |
 | `restart_app`            | 重启应用                                                 |
 | `list_cameras`           | 枚举设备和支持的格式                                           |
-| `get_preview_stream_url` | 返回 MJPEG 流地址，前端 `<img>` 直连                           |
-| `open_camera(request)`   | 打开设备，参数 `index/width/height/fps`                     |
-| `close_camera`           | 停止必要录制并释放设备、线程和编码上下文                                 |
-| `start_recording`        | 在当前预览上开始 fMP4 分段录制                                 |
-| `stop_recording`         | 完成封装并返回录制目录、段数、帧数、丢帧数和时长                       |
-| `get_camera_status`      | 查询 `idle/capturing/recording/stopping/error` 状态及检测快照 |
-| `start_monitoring`       | 按 config.json 参数启动条码监听                               |
-| `stop_monitoring`        | 停止监听并清空检测框                                           |
+| `get_preview_stream_url(channelId)` | 返回该通道的独立 MJPEG 流地址                         |
+| `open_camera(channelId,request)` | 打开指定通道，请求含 `source/width/height/fps`             |
+| `close_camera(channelId)` | 只关闭指定通道；录制中先收尾，再释放设备与线程                       |
+| `start_recording(channelId)` | 在 recorder 通道开始 fMP4 分段录制，monitor 角色会被拒绝       |
+| `stop_recording(channelId)` | 完成封装并返回录制目录、段数、帧数、丢帧数和时长                   |
+| `get_workbench_status`   | 一次返回 `channels[]` 与全局 `upload` 聚合快照                  |
+| `start_monitoring(channelId)` | 在 monitor 通道按 config.json 启动监听，recorder 角色会被拒绝 |
+| `stop_monitoring(channelId)` | 停止指定监听通道并清空检测框                                |
 | `save_upload_url(url)`   | 校验并回写上传地址到 config.json，热更新 worker；返回脱敏后的配置快照     |
 | `replay_dead_uploads`    | 手动重放死信任务（控制消息发给 upload-worker 串行执行）                 |
 
-事件：`init-progress`（`step/total/label/status/detail`，status 取 `running/done/warn/error`）、`init-finished`、`camera-preview`（`width/height/capturedAtMs` 等元数据，图像本体走 MJPEG 流）。
+事件：`init-progress`（`step/total/label/status/detail`，status 取 `running/done/warn/error`）、`init-finished`、`camera-preview`（`channelId/width/height/capturedAtMs`，图像本体走对应通道的 MJPEG 流）、`camera-detections`（A 的检测框数组）。
 
 ## 验证
 
@@ -221,7 +221,7 @@ cargo check --manifest-path src-tauri/Cargo.toml
 pnpm build
 ```
 
-单元测试不依赖真实摄像头或条码模型；合成录像测试会实际调用 ffmpeg-next 生成 fMP4，校验 H.264 流、关键帧分段、分段 PTS 归零，以及不写最终 trailer 时已完成 fragment 的可读性。手动验收：启动后确认预览持续更新；录制 5–10 秒并正常停止，打开录制目录确认时长和画面，同时观察编码帧数与丢帧统计；启动监听后确认检测框与列表一致、停止后清空，且录像画面不含检测框；最后打一次 MSI，确认安装目录名、快捷方式名称、图标与 FFmpeg DLL 均正确。
+单元测试不依赖真实摄像头或条码模型；合成录像测试会实际调用 ffmpeg-next 生成 fMP4，另覆盖通道注册、角色限制、本机设备占用和双路 MJPEG 帧隔离。手动验收：分别打开 A/B，确认两路预览持续更新且时间戳不串；同时启动 A 监听与 B 录制，再分别停止/关闭其中一路，确认另一路不受影响；B 录制 5–10 秒后停止或直接关闭 B，打开录制目录确认时长、分段与画面，且录像不含检测框；最后打一次 MSI 做发布回归。
 
 ## Linux 开机自启（可选）
 
@@ -238,7 +238,7 @@ systemctl --user enable --now luffy-workstation.service
 
 ## 当前限制
 
-- 仅支持一个活动摄像头和一个条码推理 worker，仅录制视频，不包含音频。
+- 当前界面固定展示一个监听通道 `a` 和一个录制通道 `b`；后端支持按列表注册更多 recorder，但新增通道的配置与界面仍需扩展。仅录制视频，不包含音频。
 - 条码监听只解一维码，不识别二维码。
 - 动态链接 FFmpeg（GPL 构建），DLL 随 MSI 安装，分发时需附带对应许可证文件。
 - 从设备真实格式中选择最接近请求的配置，同等条件下优先 MJPEG，再由 nokhwa 解码为 RGB24。

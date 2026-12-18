@@ -1,52 +1,55 @@
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppConfig } from "../types";
-import type { CameraContext } from "./useCamera";
+import { errorText, type WorkbenchContext } from "./useCamera";
 
-/**
- * 条码上传：地址配置（前端唯一可回写的上传字段）+ 统计 + tips 展示。
- * Token、超时、退避等高级项只手改 config.json（重启生效），不进前端。
- */
-export function useUpload(camera: CameraContext, initialUrl: string) {
-  const { status, errorMessage, disposed } = camera;
+/** 全局上传链路：保存值与弹窗草稿分离，未保存输入不会显示为已配置。 */
+export function useUpload(workbench: WorkbenchContext, initialUrl: string) {
+  const { upload, disposed } = workbench;
+  const savedUrl = ref(initialUrl);
   const uploadUrl = ref(initialUrl);
   const saving = ref(false);
-  /** 保存成功提示的时间戳（>0 表示刚保存过）。 */
   const savedAt = ref(0);
+  const saveError = ref("");
+  const configured = computed(() => upload.value.enabled || savedUrl.value.trim() !== "");
+  const dirty = computed(() => uploadUrl.value.trim() !== savedUrl.value.trim());
 
-  const upload = computed(() => status.value?.upload);
-  const configured = computed(
-    () => upload.value?.enabled ?? uploadUrl.value.trim() !== "",
-  );
+  watch(uploadUrl, () => {
+    savedAt.value = 0;
+  });
+
+  function resetDraft() {
+    uploadUrl.value = savedUrl.value;
+    savedAt.value = 0;
+    saveError.value = "";
+  }
 
   async function saveUploadUrl() {
     if (saving.value) return;
     saving.value = true;
+    saveError.value = "";
     try {
       const config = await invoke<AppConfig>("save_upload_url", {
         url: uploadUrl.value.trim(),
       });
       if (disposed.value) return;
+      savedUrl.value = config.uploadUrl;
       uploadUrl.value = config.uploadUrl;
+      upload.value.enabled = config.uploadUrl !== "";
       savedAt.value = Date.now();
-      // 状态行里的 enabled 等下一轮轮询刷新（1s）。
-      if (status.value?.upload) status.value.upload.enabled = config.uploadUrl !== "";
     } catch (error) {
-      if (!disposed.value) {
-        errorMessage.value = `保存上传地址失败：${error instanceof Error ? error.message : String(error)}`;
-      }
+      if (!disposed.value) saveError.value = `保存上传地址失败：${errorText(error)}`;
     } finally {
       saving.value = false;
     }
   }
 
-  // tips：整体覆盖上一次；手动关闭后记录签名，内容不变不弹回。
   const dismissedSignature = ref("");
   const tipSignature = computed(
-    () => `${upload.value?.tipStatus ?? ""}|${(upload.value?.tips ?? []).join("\n")}`,
+    () => `${upload.value.tipStatus ?? ""}|${upload.value.tips.join("\n")}`,
   );
-  const tips = computed(() => upload.value?.tips ?? []);
-  const tipStatus = computed(() => upload.value?.tipStatus ?? "success");
+  const tips = computed(() => upload.value.tips);
+  const tipStatus = computed(() => upload.value.tipStatus ?? "success");
   const tipsVisible = computed(
     () => tips.value.length > 0 && tipSignature.value !== dismissedSignature.value,
   );
@@ -58,8 +61,11 @@ export function useUpload(camera: CameraContext, initialUrl: string) {
     uploadUrl,
     saving,
     savedAt,
+    saveError,
+    dirty,
     upload,
     configured,
+    resetDraft,
     saveUploadUrl,
     tips,
     tipStatus,

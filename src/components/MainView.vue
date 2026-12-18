@@ -1,74 +1,79 @@
 <script setup lang="ts">
-import { computed, inject, onBeforeUnmount, onMounted, watch, watchEffect } from "vue";
-import { invoke } from "@tauri-apps/api/core";
+import { computed, inject, ref, watch, watchEffect } from "vue";
 import CameraStage from "./CameraStage.vue";
 import SourceModal from "./SourceModal.vue";
 import UploadModal from "./UploadModal.vue";
 import RecordsDrawer from "./RecordsDrawer.vue";
-import { useCamera } from "../composables/useCamera";
+import { useWorkbench } from "../composables/useCamera";
 import { useMonitor } from "../composables/useMonitor";
 import { useUpload } from "../composables/useUpload";
 import { useRecords } from "../composables/useRecords";
 import { SESSION_STATUS_KEY } from "../types";
 import type { InitialSnapshot, OverlayName } from "../types";
 
-// 工作区组合根：状态全部来自 composable，模板只做组件组装。
-// 初始化完成后才挂载，因此自检枚举过的设备与配置可直接从快照注入。
 const props = defineProps<{ snapshot: InitialSnapshot | null }>();
 const overlay = defineModel<OverlayName>("overlay", { required: true });
 
-const camera = useCamera(props.snapshot ?? undefined);
-// 监听参数（模型路径/置信度/IoU）只认 config.json，由后端在启动时读取，前端不传参。
-const monitor = useMonitor(camera);
-// 上传地址：前端唯一可回写的上传字段（保存按钮显式回写，与 rtspUrl 的防抖自动回写不同）。
-const upload = useUpload(camera, props.snapshot?.config.uploadUrl ?? "");
-// 检测记录：前端从检测事件流累积（3s 去重），仅供抽屉展示。
-const records = useRecords(camera);
+const workbench = useWorkbench(props.snapshot ?? undefined);
+const monitor = useMonitor(workbench.a);
+const upload = useUpload(workbench, props.snapshot?.config.uploadUrl ?? "");
+const records = useRecords(workbench.a);
 
-// 回写顶栏会话状态：摄像头状态 + 监听运行标记。
 const sessionStatus = inject(SESSION_STATUS_KEY);
 watchEffect(() => {
   if (!sessionStatus) return;
-  const parts = [camera.statusText.value];
-  if (monitor.monitorRunning.value) parts.push("监听运行中");
-  sessionStatus.value = { text: parts.join(" · "), cls: camera.statusClass.value };
+  sessionStatus.value = {
+    bootText: "",
+    channels: workbench.channels.map((camera) => ({
+      channelId: camera.channelId,
+      role: camera.role,
+      text: camera.navText.value,
+      cls: camera.busy.value ? "busy" : camera.status.value.state,
+      recording: camera.isRecording.value,
+      clock: camera.recordingClockText.value,
+    })),
+  };
 });
 
-// 告警 toast：操作错误 > 设备错误 > 监听错误，浮于预览顶部，不推动布局。
-const alertText = computed(
-  () =>
-    camera.errorMessage.value ||
-    camera.status.value?.lastError ||
-    camera.status.value?.monitor.lastError ||
-    "",
+const dismissedAlertKey = ref("");
+const alertCandidate = computed(() => {
+  const candidates = [
+    ["ui", workbench.uiError.value],
+    ["a-operation", workbench.a.errorMessage.value],
+    ["b-operation", workbench.b.errorMessage.value],
+    ["a-device", workbench.a.status.value.lastError ?? ""],
+    ["b-device", workbench.b.status.value.lastError ?? ""],
+    ["a-monitor", workbench.a.status.value.monitor.lastError ?? ""],
+  ] as const;
+  const found = candidates.find(([, text]) => text);
+  return found ? { key: `${found[0]}:${found[1]}`, text: found[1] } : { key: "", text: "" };
+});
+const alertText = computed(() =>
+  alertCandidate.value.key === dismissedAlertKey.value ? "" : alertCandidate.value.text,
 );
-
-// RTSP 地址是前端回写 config.json 的字段之一；300ms 防抖，避免逐字触发磁盘写入。
-let configSaveTimer: number | undefined;
-watch(camera.rtspUrl, () => {
-  window.clearTimeout(configSaveTimer);
-  configSaveTimer = window.setTimeout(() => {
-    void invoke("save_rtsp_url", { url: camera.rtspUrl.value }).catch(() => undefined);
-  }, 300);
-});
-
-// Esc 关闭任意覆盖层。
-function onKeydown(event: KeyboardEvent) {
-  if (event.key === "Escape" && overlay.value) overlay.value = "";
-}
-onMounted(() => window.addEventListener("keydown", onKeydown));
-onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
+watch(
+  () => alertCandidate.value.key,
+  (key) => {
+    // 告警消失后，下一条相同文本仍是新的错误实例。
+    if (!key) dismissedAlertKey.value = "";
+  },
+);
 </script>
 
 <template>
   <CameraStage
-    :camera="camera"
+    :a="workbench.a"
+    :b="workbench.b"
     :monitor="monitor"
     :upload="upload"
     :alert-text="alertText"
-    @dismiss-alert="camera.clearError"
+    @dismiss-alert="dismissedAlertKey = alertCandidate.key"
   />
-  <SourceModal :open="overlay === 'source'" :camera="camera" @close="overlay = ''" />
+  <SourceModal
+    :open="overlay === 'source'"
+    :workbench="workbench"
+    @close="overlay = ''"
+  />
   <UploadModal :open="overlay === 'upload'" :upload="upload" @close="overlay = ''" />
   <RecordsDrawer
     :open="overlay === 'records'"

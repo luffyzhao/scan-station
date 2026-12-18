@@ -48,11 +48,7 @@ pub fn run() {
         .on_window_event(|window, event| {
             if window.label() == "main" && matches!(event, WindowEvent::Destroyed) {
                 let manager = window.state::<ManagedCamera>();
-                if let Ok(mut manager) = manager.0.lock()
-                    && let Err(error) = manager.close()
-                {
-                    eprintln!("关闭摄像头失败：{error}");
-                }
+                manager.0.close_all();
                 // 上传线程收尾：最多等 2 秒 drain，剩余任务留在队列下次恢复。
                 window.state::<ManagedUpload>().shutdown();
             }
@@ -70,7 +66,7 @@ pub fn run() {
             commands::camera::close_camera,
             commands::camera::start_recording,
             commands::camera::stop_recording,
-            commands::camera::get_camera_status,
+            commands::camera::get_workbench_status,
             commands::monitor::start_monitoring,
             commands::monitor::stop_monitoring,
             commands::upload::save_upload_url,

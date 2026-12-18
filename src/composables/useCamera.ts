@@ -1,285 +1,266 @@
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
-import { invoke } from "@tauri-apps/api/core";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, type Ref } from "vue";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { openPath } from "@tauri-apps/plugin-opener";
 import type {
   BarcodeDetection,
   CameraDevice,
   CameraPreview,
-  InitialSnapshot,
+  CameraRole,
   CameraSource,
   CameraStatus,
+  InitialSnapshot,
   MonitorStatus,
   Operation,
   RecordingResult,
+  SourceDraft,
+  UploadSnapshot,
+  WorkbenchStatus,
 } from "../types";
 
-/** RTSP 地址本地缓存键：下次启动直接回填上一次连过的地址。 */
-const RTSP_STORAGE_KEY = "luffy-workstation.rtsp-url";
-
-function readStoredRtspUrl(): string {
-  try {
-    return window.localStorage.getItem(RTSP_STORAGE_KEY) ?? "";
-  } catch {
-    return "";
-  }
+export function emptyMonitorStatus(): MonitorStatus {
+  return {
+    running: false,
+    inferenceFrames: 0,
+    roiFrames: 0,
+    mode: "yolo",
+    lastInferenceMs: null,
+    lastError: null,
+    detections: [],
+    triggerReason: null,
+    yoloSkipped: 0,
+  };
 }
 
-function storeRtspUrl(url: string) {
-  try {
-    window.localStorage.setItem(RTSP_STORAGE_KEY, url);
-  } catch {
-    // 隐私模式下 localStorage 可能不可用，忽略即可。
-  }
+export function emptyCameraStatus(channelId: string, role: CameraRole): CameraStatus {
+  return {
+    channelId,
+    role,
+    state: "idle",
+    deviceName: null,
+    width: null,
+    height: null,
+    fps: null,
+    capturedFrames: 0,
+    encodedFrames: 0,
+    droppedFrames: 0,
+    outputPath: null,
+    recordingStartedAtMs: null,
+    lastError: null,
+    monitor: emptyMonitorStatus(),
+  };
 }
 
-/** 摄像头会话：设备枚举、打开/关闭、状态轮询、预览事件、录制与操作锁。 */
-export function useCamera(snapshot?: InitialSnapshot) {
-  const devices = ref<CameraDevice[]>(snapshot?.cameras ?? []);
-  const selectedDeviceIndex = ref(snapshot?.cameras[0]?.index ?? -1);
-  const selectedFormatIndex = ref(-1);
-  const width = ref(640);
-  const height = ref(480);
-  const fps = ref(30);
-  /** 信号源类型：本机采集设备，或局域网 RTSP 摄像头。 */
-  const sourceMode = ref<"device" | "rtsp">("device");
-  const rtspUrl = ref(snapshot?.config.rtspUrl || readStoredRtspUrl());
-  const status = ref<CameraStatus | null>(null);
-  const cameraOpen = ref(false);
-  /** 预览图像是后端 MJPEG 流：<img> 直连该地址，不再走 IPC/base64。 */
+function emptyUploadSnapshot(): UploadSnapshot {
+  return {
+    enabled: false,
+    uploaded: 0,
+    failed: 0,
+    skipped: 0,
+    dropped: 0,
+    pending: 0,
+    dead: 0,
+    dbFailures: 0,
+    lastUploadAt: null,
+    lastError: null,
+    lastResponseStatus: null,
+    tips: [],
+    tipStatus: null,
+  };
+}
+
+export function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function validRtspUrl(url: string): boolean {
+  return /^rtsps?:\/\/\S+$/i.test(url.trim());
+}
+
+export function normalizeRtspUrl(url: string): string {
+  return url.trim().replace(/^rtsps?:\/\//i, (scheme) => scheme.toLowerCase());
+}
+
+/** 与后端 OpenCameraRequest::validate 保持同一约束。 */
+export function validateSourceDraft(draft: SourceDraft): string {
+  if (!Number.isInteger(draft.fps) || draft.fps < 1 || draft.fps > 120) {
+    return "帧率必须是 1–120 的整数。";
+  }
+  if (draft.mode === "rtsp") {
+    return validRtspUrl(draft.rtspUrl)
+      ? ""
+      : "请填写有效的 RTSP 地址（rtsp:// 或 rtsps:// 开头，且不含空格）。";
+  }
+  if (!Number.isInteger(draft.deviceIndex) || draft.deviceIndex < 0) return "请先选择摄像头设备。";
+  if (
+    !Number.isInteger(draft.width) ||
+    !Number.isInteger(draft.height) ||
+    draft.width < 16 ||
+    draft.width > 7680 ||
+    draft.height < 16 ||
+    draft.height > 4320
+  ) {
+    return "宽度须在 16–7680、高度须在 16–4320 之间，且都是整数。";
+  }
+  if (draft.width % 2 !== 0 || draft.height % 2 !== 0) {
+    return "H.264/yuv420p 要求宽和高都是偶数。";
+  }
+  return "";
+}
+
+function createChannel(
+  channelId: string,
+  role: CameraRole,
+  snapshot: InitialSnapshot | undefined,
+  devices: Ref<CameraDevice[]>,
+  disposed: Ref<boolean>,
+  recordingNow: Ref<number>,
+  markMutation: () => void,
+) {
+  const cameras = snapshot?.cameras ?? [];
+  const preferredDevice = role === "monitor" ? cameras[0] : (cameras[1] ?? cameras[0]);
+  const draft = reactive<SourceDraft>({
+    mode: "device",
+    deviceIndex: preferredDevice?.index ?? -1,
+    formatIndex: -1,
+    width: role === "monitor" ? 1280 : 1920,
+    height: role === "monitor" ? 720 : 1080,
+    fps: 30,
+    rtspUrl: snapshot?.config.rtspUrls[channelId] ?? "",
+  });
+  const status = ref<CameraStatus>(emptyCameraStatus(channelId, role));
   const previewStreamUrl = ref("");
   const previewUrl = ref("");
-  /** 检测框（原图像素坐标）：后端 200ms 一刷的 camera-detections 事件，前端 SVG 叠加。 */
-  const detections = ref<BarcodeDetection[]>([]);
   const previewCapturedAtMs = ref<number | null>(null);
+  const detections = ref<BarcodeDetection[]>([]);
+  const activeSource = ref<CameraSource | null>(null);
   const recordingResult = ref<RecordingResult | null>(null);
-  const recordingStartedAt = ref<number | null>(null);
-  const recordingNow = ref(Date.now());
   const errorMessage = ref("");
   const operation = ref<Operation>("");
-  const refreshing = ref(false);
   const openingPath = ref(false);
-  /** 组件销毁标记：异步回调落地前统一检查，避免写已卸载状态。 */
-  const disposed = ref(false);
-
-  let statusTimer: number | undefined;
-  let statusRequestInFlight = false;
-  let previewUnlisten: UnlistenFn | null = null;
-  let detectionsUnlisten: UnlistenFn | null = null;
 
   const selectedDevice = computed(() =>
-    devices.value.find((device) => device.index === selectedDeviceIndex.value),
+    devices.value.find((device) => device.index === draft.deviceIndex),
   );
   const formats = computed(() => selectedDevice.value?.formats ?? []);
-  /** RTSP 地址必须带 rtsp/rtsps 协议头且不含空白。 */
-  const rtspUrlValid = computed(() => /^rtsps?:\/\/\S+$/i.test(rtspUrl.value.trim()));
-  const canOpen = computed(() =>
-    sourceMode.value === "rtsp" ? rtspUrlValid.value : selectedDeviceIndex.value >= 0,
+  const cameraOpen = computed(
+    () => status.value.state !== "idle" && status.value.deviceName != null,
   );
   const busy = computed(() => operation.value !== "");
-  const controlsLocked = computed(() => cameraOpen.value || busy.value);
-  const statusText = computed(() => {
-    if (operation.value === "open") {
-      return sourceMode.value === "rtsp" ? "正在连接 RTSP…" : "正在打开摄像头…";
-    }
-    if (operation.value === "close") {
-      return sourceMode.value === "rtsp" ? "正在断开 RTSP…" : "正在关闭摄像头…";
-    }
-    if (operation.value === "start") return "正在开始录制…";
-    if (operation.value === "stop") return "正在停止录制…";
-    if (operation.value === "monitor-start") return "正在启动条码监听…";
-    if (operation.value === "monitor-stop") return "正在停止条码监听…";
-
-    const labels: Record<CameraStatus["state"], string> = {
-      idle: "未打开",
-      capturing: "预览中",
-      recording: "录制中",
-      stopping: "正在停止",
-      error: "摄像头错误",
-    };
-    return status.value ? labels[status.value.state] : "正在获取状态…";
-  });
-  const statusClass = computed(() => status.value?.state ?? "idle");
+  const rtspUrlValid = computed(() => validRtspUrl(draft.rtspUrl));
+  const canOpen = computed(() => validateSourceDraft(draft) === "");
   const isRecording = computed(
-    () => status.value?.state === "recording" || status.value?.state === "stopping",
+    () => status.value.state === "recording" || status.value.state === "stopping",
   );
-  const formatLabel = computed(() => {
-    const currentWidth = status.value?.width ?? width.value;
-    const currentHeight = status.value?.height ?? height.value;
-    const currentFps = status.value?.fps ?? fps.value;
-    return `${currentWidth} × ${currentHeight} / ${currentFps} FPS`;
-  });
-  const frameText = computed(() => String(status.value?.capturedFrames ?? 0).padStart(6, "0"));
+  const deviceName = computed(
+    () => status.value.deviceName ?? selectedDevice.value?.name ?? "",
+  );
+  const frameText = computed(() => String(status.value.capturedFrames).padStart(6, "0"));
+  const formatLabel = computed(
+    () => `${status.value.width ?? draft.width}×${status.value.height ?? draft.height} · ${status.value.fps ?? draft.fps} FPS`,
+  );
   const previewTimestamp = computed(() => {
     if (previewCapturedAtMs.value == null) return "—";
     const date = new Date(previewCapturedAtMs.value);
-    const time = date.toLocaleTimeString("zh-CN", { hour12: false });
-    return `${time}.${String(date.getMilliseconds()).padStart(3, "0")}`;
+    return `${date.toLocaleTimeString("zh-CN", { hour12: false })}.${String(date.getMilliseconds()).padStart(3, "0")}`;
   });
   const recordingClockText = computed(() => {
     let durationMs = recordingResult.value?.durationMs ?? 0;
-    if (isRecording.value && recordingStartedAt.value != null) {
-      durationMs = Math.max(0, recordingNow.value - recordingStartedAt.value);
+    if (isRecording.value && status.value.recordingStartedAtMs != null) {
+      durationMs = Math.max(0, recordingNow.value - status.value.recordingStartedAtMs);
     }
     const totalSeconds = Math.floor(durationMs / 1000);
-    const hours = Math.floor(totalSeconds / 3600);
-    const minutes = Math.floor(totalSeconds / 60) % 60;
-    const seconds = totalSeconds % 60;
-    return [hours, minutes, seconds].map((value) => String(value).padStart(2, "0")).join(":");
+    return [
+      Math.floor(totalSeconds / 3600),
+      Math.floor(totalSeconds / 60) % 60,
+      totalSeconds % 60,
+    ]
+      .map((value) => String(value).padStart(2, "0"))
+      .join(":");
   });
-  const durationText = computed(() =>
-    recordingResult.value
-      ? `${(recordingResult.value.durationMs / 1000).toFixed(2)} 秒`
-      : "",
-  );
-  const recordingCaption = computed(() => {
-    if (status.value?.state === "stopping") return "正在完成编码器 drain 与文件封装";
-    if (status.value?.state === "recording") return "正在写入本地文件";
-    if (recordingResult.value) return `最近录制 · ${durationText.value}`;
-    return cameraOpen.value ? "预览正常，可以开始录制" : "等待摄像头连接";
+  const navText = computed(() => {
+    const label = channelId.toUpperCase();
+    if (operation.value === "open") return `${label} 打开中…`;
+    if (operation.value === "close") return `${label} 关闭中…`;
+    if (operation.value === "start") return `${label} 开始中…`;
+    if (operation.value === "stop") return `${label} 收尾中…`;
+    if (operation.value === "monitor-start") return `${label} 启动中…`;
+    if (operation.value === "monitor-stop") return `${label} 停止中…`;
+    if (status.value.state === "idle") return `${label} 已关闭`;
+    if (status.value.state === "error") return `${label} 异常`;
+    if (status.value.state === "stopping") return `${label} 收尾中…`;
+    if (status.value.state === "recording") return `${label} 录制中`;
+    if (role === "monitor" && status.value.monitor.running) return `${label} 监听中`;
+    return `${label} 已开启`;
   });
-  const droppedRate = computed(() => {
-    const captured = status.value?.capturedFrames ?? 0;
-    const dropped = status.value?.droppedFrames ?? 0;
-    return captured > 0 ? `${((dropped / captured) * 100).toFixed(2)}%` : "0.00%";
-  });
-
-  function errorText(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
-  }
 
   function clearError() {
     errorMessage.value = "";
   }
 
-  function emptyMonitorStatus(): MonitorStatus {
-    return {
-      running: false,
-      inferenceFrames: 0,
-      roiFrames: 0,
-      mode: "yolo",
-      lastInferenceMs: null,
-      lastError: null,
-      detections: [],
-      triggerReason: null,
-      yoloSkipped: 0,
-    };
-  }
-
-  async function refreshDevices() {
-    if (refreshing.value || busy.value || cameraOpen.value) return;
-    refreshing.value = true;
-    clearError();
-    try {
-      const list = await invoke<CameraDevice[]>("list_cameras");
-      if (disposed.value) return;
-      devices.value = list;
-      const selectionExists = list.some(
-        (device) => device.index === selectedDeviceIndex.value,
-      );
-      if (!selectionExists) {
-        selectedDeviceIndex.value = list[0]?.index ?? -1;
-        selectedFormatIndex.value = -1;
-      }
-    } catch (error) {
-      if (!disposed.value) errorMessage.value = `获取设备失败：${errorText(error)}`;
-    } finally {
-      refreshing.value = false;
+  async function ensurePreviewStreamUrl(): Promise<string> {
+    if (!previewStreamUrl.value) {
+      previewStreamUrl.value = await invoke<string>("get_preview_stream_url", { channelId });
     }
+    return previewStreamUrl.value;
   }
 
-  async function pollStatus() {
-    if (statusRequestInFlight || disposed.value) return;
-    statusRequestInFlight = true;
-    recordingNow.value = Date.now();
-    try {
-      const current = await invoke<CameraStatus>("get_camera_status");
-      if (disposed.value) return;
-      cameraOpen.value = current.state !== "idle" && current.deviceName != null;
-      if (!cameraOpen.value) {
-        current.monitor.running = false;
-        current.monitor.detections = [];
-      }
-      if ((current.state === "recording" || current.state === "stopping") && recordingStartedAt.value == null) {
-        recordingStartedAt.value = Date.now();
-      }
-      if (current.state !== "recording" && current.state !== "stopping" && operation.value !== "start") {
-        recordingStartedAt.value = null;
-      }
-      status.value = current;
-    } catch (error) {
-      if (!disposed.value) errorMessage.value = `获取状态失败：${errorText(error)}`;
-    } finally {
-      statusRequestInFlight = false;
+  function syncPreviewUrl() {
+    if (status.value.state === "idle") {
+      previewUrl.value = "";
+      previewCapturedAtMs.value = null;
+      activeSource.value = null;
+      detections.value = [];
+    } else if (!previewUrl.value && previewStreamUrl.value) {
+      // WebView 刷新只重建前端，后端会话仍在运行。
+      previewUrl.value = `${previewStreamUrl.value}?t=${Date.now()}`;
     }
   }
 
   async function openCamera() {
     if (busy.value || cameraOpen.value) return;
-
-    const useRtsp = sourceMode.value === "rtsp";
-    const device = selectedDevice.value;
-    if (!useRtsp && !device) {
-      errorMessage.value = "请先选择摄像头设备。";
+    const validation = validateSourceDraft(draft);
+    if (validation) {
+      errorMessage.value = validation;
       return;
     }
-    if (useRtsp && !rtspUrlValid.value) {
-      errorMessage.value = "请填写有效的 RTSP 地址（rtsp:// 或 rtsps:// 开头，且不含空格）。";
+    if (draft.mode === "device" && !selectedDevice.value) {
+      errorMessage.value = "所选设备已不在设备列表中，请刷新后重新选择。";
       return;
     }
-    if (!useRtsp && (width.value <= 0 || height.value <= 0 || fps.value <= 0)) {
-      errorMessage.value = "宽度、高度和帧率必须大于 0。";
-      return;
-    }
-    if (fps.value <= 0) {
-      errorMessage.value = "帧率必须大于 0。";
-      return;
-    }
-
-    const url = rtspUrl.value.trim();
-    const source: CameraSource = useRtsp
-      ? { kind: "rtsp", url }
-      : { kind: "device", index: device!.index };
-
+    const source: CameraSource =
+      draft.mode === "rtsp"
+        ? { kind: "rtsp", url: normalizeRtspUrl(draft.rtspUrl) }
+        : { kind: "device", index: draft.deviceIndex };
     operation.value = "open";
+    markMutation();
     clearError();
-    recordingResult.value = null;
-    recordingStartedAt.value = null;
     previewUrl.value = "";
     previewCapturedAtMs.value = null;
     detections.value = [];
+    if (role === "recorder") recordingResult.value = null;
     try {
-      // 后端返回的是打开后的真实状态：RTSP 的分辨率来自码流，不能沿用表单值。
+      const streamUrl = await ensurePreviewStreamUrl();
       const current = await invoke<CameraStatus>("open_camera", {
+        channelId,
         request: {
           source,
-          width: width.value,
-          height: height.value,
-          fps: fps.value,
+          width: draft.width,
+          height: draft.height,
+          fps: draft.fps,
         },
       });
       if (disposed.value) return;
-      cameraOpen.value = true;
-      if (useRtsp) storeRtspUrl(url);
-      // 带时间戳参数强制 <img> 重新建立 MJPEG 连接（关闭再打开时旧连接可能还挂着）。
-      previewUrl.value = previewStreamUrl.value
-        ? `${previewStreamUrl.value}?t=${Date.now()}`
-        : "";
-      status.value = {
-        ...current,
-        state: current.state === "idle" ? "capturing" : current.state,
-        deviceName: current.deviceName ?? (useRtsp ? url : device?.name ?? null),
-        monitor: current.monitor ?? emptyMonitorStatus(),
-      };
-      if (current.width && current.height) {
-        // 把码流真实参数回填到链路，避免录制/预览标注继续显示表单里的旧值。
-        width.value = current.width;
-        height.value = current.height;
-      }
-      if (current.fps) fps.value = current.fps;
+      status.value = current;
+      activeSource.value = source;
+      previewUrl.value = `${streamUrl}?t=${Date.now()}`;
+      if (current.width) draft.width = current.width;
+      if (current.height) draft.height = current.height;
+      if (current.fps) draft.fps = current.fps;
     } catch (error) {
-      if (!disposed.value) errorMessage.value = `打开信号源失败：${errorText(error)}`;
+      if (!disposed.value) errorMessage.value = `${channelId.toUpperCase()} 打开失败：${errorText(error)}`;
     } finally {
+      markMutation();
       operation.value = "";
     }
   }
@@ -287,69 +268,89 @@ export function useCamera(snapshot?: InitialSnapshot) {
   async function closeCamera() {
     if (busy.value || !cameraOpen.value) return;
     operation.value = "close";
+    markMutation();
     clearError();
+    let failure = "";
     try {
-      await invoke("close_camera");
+      // 先取回录像结果再关闭，保证“直接关闭录制中 B”也能显示真实保存信息。
+      if (role === "recorder" && status.value.state === "recording") {
+        try {
+          recordingResult.value = await invoke<RecordingResult>("stop_recording", { channelId });
+        } catch (error) {
+          failure = errorText(error);
+        }
+      }
+      try {
+        await invoke<void>("close_camera", { channelId });
+      } catch (error) {
+        failure = errorText(error);
+      }
       if (disposed.value) return;
-      cameraOpen.value = false;
       previewUrl.value = "";
       previewCapturedAtMs.value = null;
       detections.value = [];
-      recordingStartedAt.value = null;
-      status.value = {
-        state: "idle",
-        capturedFrames: status.value?.capturedFrames ?? 0,
-        encodedFrames: status.value?.encodedFrames ?? 0,
-        droppedFrames: status.value?.droppedFrames ?? 0,
-        monitor: emptyMonitorStatus(),
-      };
-    } catch (error) {
-      if (!disposed.value) errorMessage.value = `关闭摄像头失败：${errorText(error)}`;
+      activeSource.value = null;
+      status.value = emptyCameraStatus(channelId, role);
+      if (failure) errorMessage.value = `${channelId.toUpperCase()} 关闭异常：${failure}`;
     } finally {
+      markMutation();
       operation.value = "";
     }
   }
 
   async function startRecording() {
-    if (busy.value || !cameraOpen.value || status.value?.state !== "capturing") {
+    if (
+      role !== "recorder" ||
+      busy.value ||
+      !cameraOpen.value ||
+      status.value.state !== "capturing"
+    ) {
       return;
     }
     operation.value = "start";
+    markMutation();
     clearError();
+    recordingResult.value = null;
     try {
-      const result = await invoke<RecordingResult>("start_recording");
+      const result = await invoke<RecordingResult>("start_recording", { channelId });
       if (disposed.value) return;
-      recordingResult.value = result;
-      recordingStartedAt.value = Date.now();
-      recordingNow.value = recordingStartedAt.value;
-      if (status.value) status.value.state = "recording";
+      status.value = {
+        ...status.value,
+        state: "recording",
+        outputPath: result.path,
+        recordingStartedAtMs: Date.now(),
+      };
+      recordingNow.value = Date.now();
     } catch (error) {
-      if (!disposed.value) errorMessage.value = `开始录制失败：${errorText(error)}`;
+      if (!disposed.value) errorMessage.value = `${channelId.toUpperCase()} 开始录制失败：${errorText(error)}`;
     } finally {
+      markMutation();
       operation.value = "";
     }
   }
 
   async function stopRecording() {
-    if (busy.value || !cameraOpen.value || status.value?.state !== "recording") {
-      return;
-    }
+    if (role !== "recorder" || busy.value || status.value.state !== "recording") return;
     operation.value = "stop";
+    markMutation();
     clearError();
-    if (status.value) status.value.state = "stopping";
+    status.value.state = "stopping";
     try {
-      const result = await invoke<RecordingResult>("stop_recording");
+      const result = await invoke<RecordingResult>("stop_recording", { channelId });
       if (disposed.value) return;
       recordingResult.value = result;
-      recordingStartedAt.value = null;
-      recordingNow.value = Date.now();
-      if (status.value) status.value.state = "capturing";
+      status.value = {
+        ...status.value,
+        state: "capturing",
+        recordingStartedAtMs: null,
+      };
     } catch (error) {
       if (!disposed.value) {
-        errorMessage.value = `停止录制失败：${errorText(error)}`;
-        if (status.value) status.value.state = "recording";
+        errorMessage.value = `${channelId.toUpperCase()} 停止录制失败：${errorText(error)}`;
+        status.value.state = "recording";
       }
     } finally {
+      markMutation();
       operation.value = "";
     }
   }
@@ -362,96 +363,44 @@ export function useCamera(snapshot?: InitialSnapshot) {
     try {
       await openPath(path);
     } catch (error) {
-      if (!disposed.value) errorMessage.value = `打开录制目录失败：${errorText(error)}`;
+      if (!disposed.value) errorMessage.value = `${channelId.toUpperCase()} 打开录制目录失败：${errorText(error)}`;
     } finally {
       openingPath.value = false;
     }
   }
 
-  async function setupPreviewListener() {
-    // 图像走 MJPEG 流，这里只收元数据事件刷新 HUD 时间戳。
-    try {
-      const unlisten = await listen<CameraPreview>("camera-preview", (event) => {
-        if (disposed.value) return;
-        previewCapturedAtMs.value = event.payload.capturedAtMs;
-      });
-      if (disposed.value) unlisten();
-      else previewUnlisten = unlisten;
-
-      const unlistenDetections = await listen<BarcodeDetection[]>("camera-detections", (event) => {
-        if (disposed.value) return;
-        detections.value = event.payload;
-      });
-      if (disposed.value) unlistenDetections();
-      else detectionsUnlisten = unlistenDetections;
-    } catch (error) {
-      if (!disposed.value) errorMessage.value = `监听预览失败：${errorText(error)}`;
-    }
-  }
-
-  onMounted(() => {
-    void setupPreviewListener();
-    void invoke<string>("get_preview_stream_url")
-      .then((url) => {
-        if (!disposed.value) previewStreamUrl.value = url;
-      })
-      .catch((error) => {
-        if (!disposed.value) errorMessage.value = `获取预览流地址失败：${errorText(error)}`;
-      });
-    // 自检阶段已枚举过设备，直接复用快照；无快照（浏览器预览）时才重新枚举。
-    if (!snapshot) void refreshDevices();
-    else if (snapshot.cameras.length === 0) void refreshDevices();
-    void pollStatus();
-    statusTimer = window.setInterval(() => void pollStatus(), 1000);
-  });
-
-  onBeforeUnmount(() => {
-    disposed.value = true;
-    if (statusTimer !== undefined) window.clearInterval(statusTimer);
-    previewUnlisten?.();
-    previewUnlisten = null;
-    detectionsUnlisten?.();
-    detectionsUnlisten = null;
-    void invoke("close_camera").catch(() => undefined);
-  });
-
   return {
-    devices,
-    selectedDeviceIndex,
-    selectedFormatIndex,
-    width,
-    height,
-    fps,
-    sourceMode,
-    rtspUrl,
-    rtspUrlValid,
-    canOpen,
+    channelId,
+    role,
+    draft,
     status,
     cameraOpen,
+    busy,
+    operation,
+    disposed,
+    errorMessage,
+    previewStreamUrl,
     previewUrl,
     previewCapturedAtMs,
     detections,
+    activeSource,
     recordingResult,
-    errorMessage,
-    operation,
-    refreshing,
     openingPath,
-    disposed,
     selectedDevice,
     formats,
-    busy,
-    controlsLocked,
-    statusText,
-    statusClass,
+    rtspUrlValid,
+    canOpen,
     isRecording,
-    formatLabel,
+    deviceName,
     frameText,
+    formatLabel,
     previewTimestamp,
     recordingClockText,
-    recordingCaption,
-    droppedRate,
+    navText,
     clearError,
-    refreshDevices,
+    markMutation,
+    ensurePreviewStreamUrl,
+    syncPreviewUrl,
     openCamera,
     closeCamera,
     startRecording,
@@ -460,4 +409,159 @@ export function useCamera(snapshot?: InitialSnapshot) {
   };
 }
 
-export type CameraContext = ReturnType<typeof useCamera>;
+export type CameraChannelContext = ReturnType<typeof createChannel>;
+/** 兼容其他 composable 的语义命名；不再是全局单摄像头。 */
+export type CameraContext = CameraChannelContext;
+
+export function useWorkbench(snapshot?: InitialSnapshot) {
+  const devices = ref<CameraDevice[]>(snapshot?.cameras ?? []);
+  const disposed = ref(false);
+  const recordingNow = ref(Date.now());
+  const refreshing = ref(false);
+  const uiError = ref("");
+  const upload = ref<UploadSnapshot>(emptyUploadSnapshot());
+  let stateRevision = 0;
+  const markMutation = () => {
+    stateRevision += 1;
+  };
+  const a = createChannel("a", "monitor", snapshot, devices, disposed, recordingNow, markMutation);
+  const b = createChannel("b", "recorder", snapshot, devices, disposed, recordingNow, markMutation);
+  const channels = [a, b];
+
+  let statusTimer: number | undefined;
+  let clockTimer: number | undefined;
+  let statusRequestInFlight = false;
+  let previewUnlisten: UnlistenFn | null = null;
+  let detectionsUnlisten: UnlistenFn | null = null;
+
+  async function refreshDevices() {
+    if (refreshing.value) return;
+    refreshing.value = true;
+    uiError.value = "";
+    try {
+      const list = await invoke<CameraDevice[]>("list_cameras");
+      if (disposed.value) return;
+      devices.value = list;
+      for (const channel of channels) {
+        if (!list.some((device) => device.index === channel.draft.deviceIndex)) {
+          channel.draft.deviceIndex = list[0]?.index ?? -1;
+          channel.draft.formatIndex = -1;
+        }
+      }
+    } catch (error) {
+      if (!disposed.value) uiError.value = `获取设备失败：${errorText(error)}`;
+    } finally {
+      refreshing.value = false;
+    }
+  }
+
+  async function applySource(channelId: string, next: SourceDraft) {
+    const validation = validateSourceDraft(next);
+    if (validation) throw new Error(validation);
+    const channel = channels.find((item) => item.channelId === channelId);
+    if (!channel) throw new Error(`通道 ${channelId} 不存在。`);
+    if (next.mode === "device" && !devices.value.some((device) => device.index === next.deviceIndex)) {
+      throw new Error("所选设备已不在设备列表中，请刷新后重新选择。");
+    }
+    const normalized = { ...next, rtspUrl: normalizeRtspUrl(next.rtspUrl) };
+    if (normalized.mode === "rtsp") {
+      await invoke<void>("save_rtsp_url", {
+        channelId,
+        url: normalized.rtspUrl,
+      });
+    }
+    if (!disposed.value) Object.assign(channel.draft, normalized);
+  }
+
+  async function pollStatus() {
+    if (statusRequestInFlight || disposed.value) return;
+    statusRequestInFlight = true;
+    const requestRevision = stateRevision;
+    try {
+      const current = await invoke<WorkbenchStatus>("get_workbench_status");
+      if (disposed.value || requestRevision !== stateRevision) return;
+      if (uiError.value.startsWith("获取状态失败：")) uiError.value = "";
+      upload.value = current.upload;
+      for (const next of current.channels) {
+        const channel = channels.find((item) => item.channelId === next.channelId);
+        // 命令进行中的乐观状态由命令返回值收敛，避免旧轮询把它覆盖回去。
+        if (!channel || channel.busy.value) continue;
+        channel.status.value = next;
+        channel.syncPreviewUrl();
+        if (next.state === "idle" || !next.monitor.running) channel.detections.value = [];
+      }
+    } catch (error) {
+      if (!disposed.value) uiError.value = `获取状态失败：${errorText(error)}`;
+    } finally {
+      statusRequestInFlight = false;
+    }
+  }
+
+  async function setupListeners() {
+    try {
+      const unlistenPreview = await listen<CameraPreview>("camera-preview", (event) => {
+        const channel = channels.find((item) => item.channelId === event.payload.channelId);
+        if (!disposed.value && channel) {
+          channel.previewCapturedAtMs.value = event.payload.capturedAtMs;
+        }
+      });
+      if (disposed.value) unlistenPreview();
+      else previewUnlisten = unlistenPreview;
+
+      const unlistenDetections = await listen<BarcodeDetection[]>(
+        "camera-detections",
+        (event) => {
+          if (!disposed.value) a.detections.value = event.payload;
+        },
+      );
+      if (disposed.value) unlistenDetections();
+      else detectionsUnlisten = unlistenDetections;
+    } catch {
+      // 浏览器无 Tauri 事件总线；真实桌面环境的后端错误仍由轮询暴露。
+    }
+  }
+
+  onMounted(() => {
+    // 浏览器只做空状态和交互预览，不把“无 Tauri 后端”误报为设备故障。
+    if (!isTauri()) return;
+    void setupListeners();
+    for (const channel of channels) {
+      void channel.ensurePreviewStreamUrl().then(() => channel.syncPreviewUrl()).catch((error) => {
+        if (!disposed.value) channel.errorMessage.value = `获取预览地址失败：${errorText(error)}`;
+      });
+    }
+    if (devices.value.length === 0) void refreshDevices();
+    void pollStatus();
+    statusTimer = window.setInterval(() => void pollStatus(), 1000);
+    clockTimer = window.setInterval(() => {
+      recordingNow.value = Date.now();
+    }, 500);
+  });
+
+  onBeforeUnmount(() => {
+    disposed.value = true;
+    if (statusTimer !== undefined) window.clearInterval(statusTimer);
+    if (clockTimer !== undefined) window.clearInterval(clockTimer);
+    previewUnlisten?.();
+    detectionsUnlisten?.();
+    previewUnlisten = null;
+    detectionsUnlisten = null;
+  });
+
+  return {
+    a,
+    b,
+    channels,
+    devices,
+    upload,
+    uiError,
+    refreshing,
+    disposed,
+    refreshDevices,
+    applySource,
+  };
+}
+
+/** 保留旧函数名作为迁移入口，实际返回双通道工作台。 */
+export const useCamera = useWorkbench;
+export type WorkbenchContext = ReturnType<typeof useWorkbench>;

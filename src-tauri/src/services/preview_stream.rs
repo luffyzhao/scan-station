@@ -1,11 +1,11 @@
-//! MJPEG 预览流服务：本地 HTTP 服务器按 multipart/x-mixed-replace 推送 JPEG 帧。
-//! 图像数据不再走 IPC/base64：前端 `<img>` 直连本服务，IPC 事件只带元数据。
-//! 帧槽存原始 RGB（与录制路径共享 `Arc<[u8]>`），缩放与 JPEG 编码都在
-//! 每个客户端各自的推送线程里完成——采集线程零编码开销，无人连接时不编码。
+//! 双路 MJPEG 预览流服务：本地 HTTP 服务器按 multipart/x-mixed-replace 推送 JPEG 帧。
+//! A/B 各有独立帧槽和条件变量；图像不走 IPC/base64，缩放与 JPEG 编码都在
+//! 每个客户端自己的推送线程里完成，无人连接时不编码。
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -18,11 +18,9 @@ use image::RgbImage;
 use image::codecs::jpeg::JpegEncoder;
 
 const BOUNDARY: &str = "frame";
-/// 客户端闲置断开阈值：预览正常时 200ms 一帧，30 秒无新帧说明采集已停止。
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const JPEG_QUALITY: u8 = 72;
 
-/// 帧槽里的一帧原始 RGB：采集线程只放 `Arc`，编码延迟到消费侧。
 struct RawFrame {
     rgb: Arc<[u8]>,
     width: u32,
@@ -45,15 +43,24 @@ struct Slot {
     frame: Option<RawFrame>,
 }
 
-struct Shared {
+#[derive(Default)]
+struct ChannelShared {
     slot: Mutex<Slot>,
     changed: Condvar,
+}
+
+struct Shared {
+    channels: RwLock<HashMap<String, Arc<ChannelShared>>>,
     port: u16,
-    /// 目标预览宽度：0 表示不缩放（原图直出）。
     preview_width: u32,
 }
 
-/// 预览帧分发中心：worker 线程 publish 原始帧，每个 HTTP 连接一个推送线程。
+impl Shared {
+    fn channel(&self, channel_id: &str) -> Option<Arc<ChannelShared>> {
+        self.channels.read().ok()?.get(channel_id).cloned()
+    }
+}
+
 #[derive(Clone)]
 pub struct PreviewHub {
     shared: Arc<Shared>,
@@ -61,7 +68,6 @@ pub struct PreviewHub {
 
 impl PreviewHub {
     /// 绑定 127.0.0.1 随机端口并启动接受线程，应用生命周期内只调用一次。
-    /// `preview_width` 为 0 时不缩放，直接按采集分辨率编码。
     pub fn start(preview_width: u32) -> Result<Self, String> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .map_err(|error| format!("启动预览流服务失败：{error}"))?;
@@ -70,8 +76,7 @@ impl PreviewHub {
             .map_err(|error| format!("读取预览流服务端口失败：{error}"))?
             .port();
         let shared = Arc::new(Shared {
-            slot: Mutex::new(Slot::default()),
-            changed: Condvar::new(),
+            channels: RwLock::new(HashMap::new()),
             port,
             preview_width,
         });
@@ -100,28 +105,108 @@ impl PreviewHub {
         Ok(Self { shared })
     }
 
-    /// 前端 `<img>` 直连的流地址。
-    pub fn url(&self) -> String {
-        format!("http://127.0.0.1:{}/preview.mjpeg", self.shared.port)
+    /// 注册稳定通道 ID。重复注册保留原帧槽，避免进行中的客户端断流。
+    pub fn register_channel(&self, channel_id: &str) -> Result<(), String> {
+        if channel_id.is_empty()
+            || !channel_id
+                .chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+        {
+            return Err("通道 ID 只能包含小写字母、数字和连字符".into());
+        }
+        let mut channels = self
+            .shared
+            .channels
+            .write()
+            .map_err(|_| "预览通道锁已损坏".to_string())?;
+        channels
+            .entry(channel_id.to_string())
+            .or_insert_with(|| Arc::new(ChannelShared::default()));
+        Ok(())
     }
 
-    /// 发布一帧原始 RGB：只保留最新帧，慢客户端自动跟帧而不是排队积压。
-    pub fn publish(&self, rgb: Arc<[u8]>, width: u32, height: u32) {
-        if let Ok(mut slot) = self.shared.slot.lock() {
+    pub fn url(&self, channel_id: &str) -> Result<String, String> {
+        if self.shared.channel(channel_id).is_none() {
+            return Err(format!("预览通道 {channel_id} 未注册"));
+        }
+        Ok(format!(
+            "http://127.0.0.1:{}/preview/{channel_id}.mjpeg",
+            self.shared.port
+        ))
+    }
+
+    /// 关闭或重开时释放旧 RGB 帧，并唤醒等待中的客户端。
+    pub fn clear_channel(&self, channel_id: &str) {
+        let Some(shared) = self.shared.channel(channel_id) else {
+            return;
+        };
+        if let Ok(mut slot) = shared.slot.lock() {
+            slot.seq = slot.seq.wrapping_add(1);
+            slot.frame = None;
+            shared.changed.notify_all();
+        }
+    }
+
+    /// 每通道只保留最新帧；一路发布不会唤醒或覆盖另一路客户端。
+    pub fn publish(&self, channel_id: &str, rgb: Arc<[u8]>, width: u32, height: u32) {
+        let Some(shared) = self.shared.channel(channel_id) else {
+            eprintln!("预览通道 {channel_id} 未注册，丢弃发布");
+            return;
+        };
+        if let Ok(mut slot) = shared.slot.lock() {
             slot.seq += 1;
             slot.frame = Some(RawFrame { rgb, width, height });
-            self.shared.changed.notify_all();
+            shared.changed.notify_all();
         }
     }
 }
 
+fn read_http_request(stream: &mut TcpStream) -> String {
+    let mut request = [0u8; 1024];
+    let mut used = 0;
+    while used < request.len() {
+        match stream.read(&mut request[used..]) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                used += read;
+                if request[..used].contains(&b'\n') {
+                    break;
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&request[..used]).into_owned()
+}
+
 fn serve_client(mut stream: TcpStream, shared: Arc<Shared>) {
     let _ = stream.set_nodelay(true);
-    // 消费请求头（img 标签的请求无需解析）；读不到也照常按流响应。
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let mut request = [0u8; 1024];
-    let _ = stream.read(&mut request);
+    let request = read_http_request(&mut stream);
     let _ = stream.set_read_timeout(None);
+    let path = request
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("");
+    let channel_id = path
+        .strip_prefix("/preview/")
+        .and_then(|value| value.strip_suffix(".mjpeg"))
+        .filter(|value| !value.is_empty() && !value.contains('/'));
+    let channel_shared = channel_id.and_then(|id| shared.channel(id));
+    let Some(channel_shared) = channel_shared else {
+        let body = "Not Found";
+        let _ = stream.write_all(
+            format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        );
+        return;
+    };
 
     let header = format!(
         "HTTP/1.1 200 OK\r\n\
@@ -137,7 +222,7 @@ fn serve_client(mut stream: TcpStream, shared: Arc<Shared>) {
     let mut encoder = FrameEncoder::new(shared.preview_width);
     loop {
         let frame = {
-            let Ok(mut slot) = shared.slot.lock() else {
+            let Ok(mut slot) = channel_shared.slot.lock() else {
                 return;
             };
             loop {
@@ -147,22 +232,22 @@ fn serve_client(mut stream: TcpStream, shared: Arc<Shared>) {
                     last_seq = slot.seq;
                     break frame;
                 }
-                let (guard, timeout) = match shared.changed.wait_timeout(slot, CLIENT_IDLE_TIMEOUT)
+                let (guard, timeout) = match channel_shared
+                    .changed
+                    .wait_timeout(slot, CLIENT_IDLE_TIMEOUT)
                 {
                     Ok(pair) => pair,
                     Err(_) => return,
                 };
                 slot = guard;
-                // 长时间无新帧（摄像头已关）主动断开，前端 <img> 结束加载。
                 if timeout.timed_out() {
                     return;
                 }
             }
         };
 
-        // 编码在持锁区之外进行：1080p 编码 20-70ms，不能阻塞 worker 发布新帧。
+        // 编码在持锁区之外进行，慢客户端不能阻塞采集 worker 发布新帧。
         let Some(jpeg) = encoder.encode(&frame) else {
-            // 编码失败跳过这一帧，等下一帧再试，不断开连接。
             continue;
         };
         let part_header = format!(
@@ -173,13 +258,11 @@ fn serve_client(mut stream: TcpStream, shared: Arc<Shared>) {
             || stream.write_all(&jpeg).is_err()
             || stream.write_all(b"\r\n").is_err()
         {
-            // 客户端断开（前端清空 src 或窗口关闭）。
             return;
         }
     }
 }
 
-/// 每个客户端线程独占的缩放 + JPEG 编码器：swscale 上下文按输入/输出尺寸缓存复用。
 struct FrameEncoder {
     preview_width: u32,
     scaler: Option<ScalingContext>,
@@ -195,7 +278,6 @@ impl FrameEncoder {
         }
     }
 
-    /// 编码一帧；失败时打日志并返回 None，由调用方跳过该帧。
     fn encode(&mut self, frame: &RawFrame) -> Option<Vec<u8>> {
         let (target_width, target_height) =
             target_dims(frame.width, frame.height, self.preview_width);
@@ -231,7 +313,6 @@ impl FrameEncoder {
         Some(jpeg)
     }
 
-    /// swscale 的 SIMD 缩放：1080p→1280x720 约 2-4ms，远快于 image::imageops::resize。
     fn downscale(
         &mut self,
         frame: &RawFrame,
@@ -283,7 +364,6 @@ impl FrameEncoder {
     }
 }
 
-/// 目标预览尺寸：preview_width 为 0 或不小于原图时保持原尺寸，否则等比缩放。
 fn target_dims(width: u32, height: u32, preview_width: u32) -> (u32, u32) {
     if preview_width == 0 || width <= preview_width {
         return (width, height);
@@ -311,37 +391,142 @@ fn copy_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
+
+    fn connect(hub: &PreviewHub, channel_id: &str) -> TcpStream {
+        hub.register_channel(channel_id).unwrap();
+        let url = hub.url(channel_id).unwrap();
+        let addr = url
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap()
+            .to_string();
+        let path = url.split("://").nth(1).unwrap()[addr.len()..].to_string();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())
+            .unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+    }
+
+    fn solid_frame(value: u8) -> Arc<[u8]> {
+        Arc::from(vec![value; 8 * 8 * 3].into_boxed_slice())
+    }
+
+    fn read_first_jpeg(client: &mut TcpStream) -> Vec<u8> {
+        let mut received = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = client.read(&mut chunk).unwrap();
+            assert!(n > 0, "预览连接在首帧前关闭");
+            received.extend_from_slice(&chunk[..n]);
+            if received.windows(2).any(|window| window == [0xFF, 0xD9]) {
+                break;
+            }
+        }
+        assert!(String::from_utf8_lossy(&received).contains("multipart/x-mixed-replace"));
+        let start = received
+            .windows(2)
+            .position(|window| window == [0xFF, 0xD8])
+            .unwrap();
+        let end = received[start..]
+            .windows(2)
+            .position(|window| window == [0xFF, 0xD9])
+            .unwrap()
+            + start
+            + 2;
+        received[start..end].to_vec()
+    }
 
     #[test]
     fn streams_published_frames_to_connected_client() {
         let hub = PreviewHub::start(0).unwrap();
-        let addr = hub.url().replace("http://", "");
-        let addr = addr.split('/').next().unwrap().to_string();
+        let mut client = connect(&hub, "a");
+        hub.publish("a", solid_frame(127), 8, 8);
+        let jpeg = read_first_jpeg(&mut client);
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+    }
+
+    #[test]
+    fn channels_do_not_overwrite_each_others_frames() {
+        let hub = PreviewHub::start(0).unwrap();
+        let mut a = connect(&hub, "a");
+        let mut b = connect(&hub, "b");
+        hub.publish("a", solid_frame(10), 8, 8);
+        hub.publish("b", solid_frame(240), 8, 8);
+
+        for (client, dark) in [(&mut a, true), (&mut b, false)] {
+            let jpeg = read_first_jpeg(client);
+            let image = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+            let mean = image.pixels().map(|pixel| pixel[0] as u32).sum::<u32>() / 64;
+            if dark {
+                assert!(mean < 50, "A 收到了其他通道的帧，均值 {mean}");
+            } else {
+                assert!(mean > 200, "B 收到了其他通道的帧，均值 {mean}");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_preview_path_returns_404() {
+        let hub = PreviewHub::start(0).unwrap();
+        hub.register_channel("a").unwrap();
+        let addr = hub
+            .url("a")
+            .unwrap()
+            .replace("http://", "")
+            .split('/')
+            .next()
+            .unwrap()
+            .to_string();
         let mut client = TcpStream::connect(addr).unwrap();
         client
             .write_all(b"GET /preview.mjpeg HTTP/1.1\r\n\r\n")
             .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 404"));
+    }
 
-        let rgb: Vec<u8> = (0..8 * 8 * 3).map(|index| (index % 251) as u8).collect();
-        hub.publish(Arc::from(rgb.into_boxed_slice()), 8, 8);
-
+    #[test]
+    fn accepts_request_line_split_across_tcp_reads() {
+        let hub = PreviewHub::start(0).unwrap();
+        hub.register_channel("a").unwrap();
+        let addr = hub
+            .url("a")
+            .unwrap()
+            .replace("http://", "")
+            .split('/')
+            .next()
+            .unwrap()
+            .to_string();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(b"GET /pre").unwrap();
+        thread::sleep(Duration::from_millis(30));
+        client.write_all(b"view/a.mjpeg HTTP/1.1\r\n\r\n").unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let mut received = Vec::new();
-        let mut chunk = [0u8; 4096];
-        // JPEG 以 FF D8 开头、FF D9 结尾，收到完整一帧即停止读取。
-        loop {
-            let n = client.read(&mut chunk).unwrap();
-            received.extend_from_slice(&chunk[..n]);
-            if received.windows(2).any(|w| w == [0xFF, 0xD9]) {
-                break;
-            }
-        }
-        let text = String::from_utf8_lossy(&received);
-        assert!(text.contains("multipart/x-mixed-replace"));
-        assert!(received.windows(2).any(|w| w == [0xFF, 0xD8]));
+        hub.publish("a", solid_frame(127), 8, 8);
+        assert!(read_first_jpeg(&mut client).starts_with(&[0xFF, 0xD8]));
+    }
+
+    #[test]
+    fn clear_channel_releases_the_last_rgb_frame() {
+        let hub = PreviewHub::start(0).unwrap();
+        hub.register_channel("a").unwrap();
+        hub.publish("a", solid_frame(127), 8, 8);
+        let shared = hub.shared.channel("a").unwrap();
+        assert!(shared.slot.lock().unwrap().frame.is_some());
+
+        hub.clear_channel("a");
+        let slot = shared.slot.lock().unwrap();
+        assert!(slot.frame.is_none());
+        assert_eq!(slot.seq, 2);
     }
 
     #[test]
@@ -388,15 +573,6 @@ mod tests {
         let jpeg = encoder.encode(&frame).unwrap();
         eprintln!(
             "缩放+JPEG 1080p->1280x720: {:?}（{} KB）",
-            started.elapsed(),
-            jpeg.len() / 1024
-        );
-
-        let mut unscaled = FrameEncoder::new(0);
-        let started = Instant::now();
-        let jpeg = unscaled.encode(&frame).unwrap();
-        eprintln!(
-            "JPEG 1080p 原图直出: {:?}（{} KB）",
             started.elapsed(),
             jpeg.len() / 1024
         );

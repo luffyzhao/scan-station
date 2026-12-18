@@ -1,6 +1,15 @@
 use super::monitor_types::MonitorStatus;
+use crate::data::upload::UploadSnapshot;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+/// 通道角色决定能力边界；通道 ID 使用独立字符串，新增录制路不需要修改枚举。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CameraRole {
+    Monitor,
+    Recorder,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,7 +40,6 @@ pub struct CameraDevice {
     pub formats: Vec<CameraFormatDto>,
 }
 
-/// 采集源：本机设备按索引打开，网络源直接给 RTSP 地址。
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum CameraSource {
@@ -71,12 +79,10 @@ pub(super) fn mask_credentials(url: &str) -> String {
 pub struct OpenCameraRequest {
     #[serde(default)]
     pub source: CameraSource,
-    /// 本机设备：打开请求；RTSP：忽略（尺寸由流决定，仅做记录）。
     #[serde(default = "default_width")]
     pub width: u32,
     #[serde(default = "default_height")]
     pub height: u32,
-    /// RTSP 下作为编码器的帧率参数，录像时间戳使用实际采集时刻。
     #[serde(default = "default_fps")]
     pub fps: u32,
 }
@@ -128,6 +134,9 @@ impl OpenCameraRequest {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CameraStatus {
+    /// 稳定通道 ID，例如 a/b；前端不能把它当数组下标。
+    pub channel_id: String,
+    pub role: CameraRole,
     pub state: CameraState,
     pub monitor: MonitorStatus,
     pub device_name: Option<String>,
@@ -138,16 +147,15 @@ pub struct CameraStatus {
     pub encoded_frames: u64,
     pub dropped_frames: u64,
     pub output_path: Option<PathBuf>,
+    pub recording_started_at_ms: Option<u64>,
     pub last_error: Option<String>,
-    /// 上传链路统计快照：由 get_camera_status 轮询时从 ManagedUpload 并入。
-    /// 放 CameraStatus 顶层而非 MonitorStatus：停止监听时 monitor 整体重置，
-    /// 上传统计属于常驻上传线程，不能跟着被清掉。
-    pub upload: crate::data::upload::UploadSnapshot,
 }
 
-impl Default for CameraStatus {
-    fn default() -> Self {
+impl CameraStatus {
+    pub fn for_channel(channel_id: impl Into<String>, role: CameraRole) -> Self {
         Self {
+            channel_id: channel_id.into(),
+            role,
             state: CameraState::Idle,
             monitor: MonitorStatus::default(),
             device_name: None,
@@ -158,13 +166,11 @@ impl Default for CameraStatus {
             encoded_frames: 0,
             dropped_frames: 0,
             output_path: None,
+            recording_started_at_ms: None,
             last_error: None,
-            upload: crate::data::upload::UploadSnapshot::default(),
         }
     }
-}
 
-impl CameraStatus {
     pub fn recording(&self) -> bool {
         self.state == CameraState::Recording
     }
@@ -175,10 +181,23 @@ impl CameraStatus {
     }
 }
 
+impl Default for CameraStatus {
+    fn default() -> Self {
+        Self::for_channel("a", CameraRole::Monitor)
+    }
+}
+
+/// 列表模型允许后续增加录制通道；V4 默认注册 a=monitor、b=recorder。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkbenchStatus {
+    pub channels: Vec<CameraStatus>,
+    pub upload: UploadSnapshot,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordingResult {
-    /// 本次录制目录，内部包含一个或多个独立可播放的 fMP4 分段。
     pub path: PathBuf,
     pub encoded_frames: u64,
     pub dropped_frames: u64,
@@ -198,10 +217,10 @@ impl RecordingResult {
     }
 }
 
-/// 预览元数据事件：图像本体走 MJPEG 流，事件只带 HUD 需要的尺寸与时间戳。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewEvent {
+    pub channel_id: String,
     pub width: u32,
     pub height: u32,
     pub captured_at_ms: u64,
@@ -240,7 +259,6 @@ mod tests {
 
     #[test]
     fn validates_rtsp_url_without_touching_dimensions() {
-        // RTSP 的尺寸来自码流，请求里的宽高不参与校验。
         assert!(
             rtsp_request("rtsp://192.168.1.10:8554/live")
                 .validate()
@@ -257,7 +275,6 @@ mod tests {
         let device: OpenCameraRequest =
             serde_json::from_str(r#"{"source":{"kind":"device","index":2}}"#).unwrap();
         assert_eq!(device.source, CameraSource::Device { index: 2 });
-
         let rtsp: OpenCameraRequest =
             serde_json::from_str(r#"{"source":{"kind":"rtsp","url":"rtsp://host/live"},"fps":25}"#)
                 .unwrap();
@@ -268,23 +285,32 @@ mod tests {
             }
         );
         assert_eq!(rtsp.fps, 25);
-        // 缺省宽高按默认值补齐，fps 缺省 30。
         assert_eq!((rtsp.width, rtsp.height), (640, 480));
     }
 
     #[test]
-    fn default_status_is_idle() {
-        let status = CameraStatus::default();
-        assert_eq!(status.state, CameraState::Idle);
-        assert!(!status.recording());
-        assert_eq!(status.captured_frames, 0);
+    fn channel_ids_are_not_limited_to_an_enum() {
+        let status = CameraStatus::for_channel("record-c", CameraRole::Recorder);
+        let value = serde_json::to_value(status).unwrap();
+        assert_eq!(value["channelId"], "record-c");
+        assert_eq!(value["role"], "recorder");
+        assert_eq!(value["state"], "idle");
+        assert!(value.get("recordingStartedAtMs").is_some());
     }
 
     #[test]
-    fn status_serializes_to_frontend_contract() {
-        let value = serde_json::to_value(CameraStatus::default()).unwrap();
-        assert_eq!(value["state"], "idle");
-        assert!(value.get("capturedFrames").is_some());
-        assert!(value.get("droppedFrames").is_some());
+    fn role_uses_stable_lowercase_wire_values() {
+        assert_eq!(
+            serde_json::to_string(&CameraRole::Monitor).unwrap(),
+            "\"monitor\""
+        );
+        assert_eq!(
+            serde_json::to_string(&CameraRole::Recorder).unwrap(),
+            "\"recorder\""
+        );
+        assert_eq!(
+            serde_json::from_str::<CameraRole>("\"recorder\"").unwrap(),
+            CameraRole::Recorder
+        );
     }
 }

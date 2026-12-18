@@ -56,7 +56,7 @@ const savedClip = computed(() => {
   const result = recordingResult.value;
   if (!result || isRecording.value) return null;
   const name = result.path.split(/[\\/]/).pop() ?? result.path;
-  return { name, seconds: (result.durationMs / 1000).toFixed(1) };
+  return { name, seconds: (result.durationMs / 1000).toFixed(1), segments: result.segmentCount };
 });
 
 function polygonPoints(detection: BarcodeDetection): string {
@@ -181,8 +181,8 @@ function labelAnchor(detection: BarcodeDetection): [number, number] {
 
     <!-- 录制完成提示：传输条上方 -->
     <div v-if="savedClip" class="stage-saved" role="status">
-      <span>已保存 {{ savedClip.seconds }}s · <b>{{ savedClip.name }}</b></span>
-      <button class="stage-saved-open" type="button" :disabled="openingPath" @click="camera.openRecording">打开文件</button>
+      <span>已保存 {{ savedClip.seconds }}s · {{ savedClip.segments }} 段 · <b>{{ savedClip.name }}</b></span>
+      <button class="stage-saved-open" type="button" :disabled="openingPath" @click="camera.openRecording">打开目录</button>
     </div>
 
     <!-- 底部悬浮主操作条 -->

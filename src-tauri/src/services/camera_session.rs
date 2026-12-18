@@ -4,14 +4,14 @@ use super::monitor_worker::{MonitorWorker, SharedMonitorStatus, UploadContext};
 use super::preview::publish_preview;
 use super::preview_stream::PreviewHub;
 use super::recorder::{
-    ENCODER_QUEUE_SIZE, EncoderCommand, RecordingShared, now_millis, recording_file_name,
-    run_resident_encoder,
+    ENCODER_QUEUE_SIZE, EncoderCommand, EncoderFrame, RecordingShared, now_millis,
+    recording_directory_name, run_resident_encoder,
 };
 use crate::data::camera_device as device;
 use crate::data::camera_types::{
     CameraSource, CameraState, CameraStatus, OpenCameraRequest, RecordingResult,
 };
-use crate::data::encoder::EncoderConfig;
+use crate::data::encoder::{DEFAULT_SEGMENT_DURATION, EncoderConfig};
 use crate::data::frame::SourceFrame;
 use crate::data::model_pool::SharedYoloModel;
 use crate::data::monitor_types::{MonitorRequest, MonitorStatus};
@@ -143,9 +143,9 @@ fn open_source(
             let width = session.width();
             let height = session.height();
             let label = session.label().to_string();
-            // SDP 里的帧率不可靠，录制时间戳统一用请求里的帧率作基准。
+            // SDP 里的帧率不可靠，编码器帧率参数统一用请求里的帧率。
             let fps = request.fps;
-            eprintln!("{label} 出流：{width}x{height}，录制按 {fps}fps 计时");
+            eprintln!("{label} 出流：{width}x{height}，编码帧率参数 {fps}fps");
 
             Ok(OpenedSource {
                 source: CaptureSource::Network(session),
@@ -199,7 +199,7 @@ impl CameraSession {
 
         // 常驻编码线程随会话启动待命：开始/停止录制只是线程内开关 muxer，
         // 初始化开销（含无 GPU 时的 nvenc/qsv 探测）不会阻塞 worker。
-        let (encoder_frame_tx, encoder_frame_rx) = bounded::<Arc<[u8]>>(ENCODER_QUEUE_SIZE);
+        let (encoder_frame_tx, encoder_frame_rx) = bounded::<EncoderFrame>(ENCODER_QUEUE_SIZE);
         let (encoder_command_tx, encoder_command_rx) = bounded::<EncoderCommand>(4);
         let recording_shared = Arc::new(RecordingShared::default());
         let encoder_shared = Arc::clone(&recording_shared);
@@ -268,12 +268,13 @@ impl CameraSession {
     }
 
     pub fn start_recording(&self, output_dir: &Path) -> Result<RecordingResult, String> {
-        let path = output_dir.join(recording_file_name(now_millis()?));
+        let path = output_dir.join(recording_directory_name(now_millis()?));
         let config = EncoderConfig {
             width: self.width,
             height: self.height,
             fps: self.fps,
-            output: path,
+            output_dir: path,
+            segment_duration: DEFAULT_SEGMENT_DURATION,
         };
         let (response, result) = bounded(1);
         self.encoder_command_tx
@@ -379,7 +380,7 @@ fn run_worker(
     dropped_frames: Arc<AtomicU64>,
     width: u32,
     height: u32,
-    encoder_frame_tx: Sender<Arc<[u8]>>,
+    encoder_frame_tx: Sender<EncoderFrame>,
     recording_shared: Arc<RecordingShared>,
     preview_hub: PreviewHub,
 ) {
@@ -429,6 +430,7 @@ fn run_worker(
                     }
                 };
 
+                let captured_at = Instant::now();
                 let dropped = dropped_frames.load(Ordering::Relaxed);
                 if let Ok(mut current) = status.write() {
                     current.captured_frames += 1;
@@ -460,7 +462,12 @@ fn run_worker(
                 // 队列满说明编码持续跟不上，计为丢弃；编码线程内的错误由它自行收尾上报。
                 let encode_started = Instant::now();
                 if recording_shared.recording.load(Ordering::Relaxed)
-                    && encoder_frame_tx.try_send(Arc::from(pixels)).is_err()
+                    && encoder_frame_tx
+                        .try_send(EncoderFrame {
+                            data: Arc::from(pixels),
+                            captured_at,
+                        })
+                        .is_err()
                 {
                     dropped_frames.fetch_add(1, Ordering::Relaxed);
                 }

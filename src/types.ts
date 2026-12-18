@@ -93,10 +93,12 @@ export interface BarcodeDetection {
 }
 
 export interface RecordingResult {
+  /** 本次录制目录，内部为 segment-0001.mp4 等 fMP4 分段。 */
   path: string;
   encodedFrames: number;
   droppedFrames: number;
   durationMs: number;
+  segmentCount: number;
 }
 
 /** 预览元数据事件：图像本体走 MJPEG 流，事件只带 HUD 需要的尺寸与时间戳。 */

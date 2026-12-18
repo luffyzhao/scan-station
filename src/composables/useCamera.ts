@@ -362,7 +362,7 @@ export function useCamera(snapshot?: InitialSnapshot) {
     try {
       await openPath(path);
     } catch (error) {
-      if (!disposed.value) errorMessage.value = `打开录制文件失败：${errorText(error)}`;
+      if (!disposed.value) errorMessage.value = `打开录制目录失败：${errorText(error)}`;
     } finally {
       openingPath.value = false;
     }

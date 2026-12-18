@@ -1,6 +1,6 @@
 # Luffy Workstation
 
-Vue 3 + TypeScript + Tauri 2 桌面应用。本机摄像头或 RTSP 网络摄像头做实时预览与 H.264/MP4 录制，独立 YOLO 线程定位条码，zedbar 只解一维码。Track 管存在与位置，解码只更新内容与 ROI：成功后用 zedbar bounds 收紧，失败只放大 ROI 或请求重定位，不删 Track。
+Vue 3 + TypeScript + Tauri 2 桌面应用。本机摄像头或 RTSP 网络摄像头做实时预览与 H.264/fMP4 分段录制，独立 YOLO 线程定位条码，zedbar 只解一维码。Track 管存在与位置，解码只更新内容与 ROI：成功后用 zedbar bounds 收紧，失败只放大 ROI 或请求重定位，不删 Track。
 
 ## 界面截图
 
@@ -20,7 +20,7 @@ Vue 3 + TypeScript + Tauri 2 桌面应用。本机摄像头或 RTSP 网络摄像
 
 三条下游各自独立线程、各自背压：预览约 5 fps 发布到帧槽（本地 `127.0.0.1` 随机端口的 MJPEG HTTP 流，前端 `<img>` 直连，缩放与 JPEG 编码在每个客户端自己的推送线程里完成，无人连接时不编码，`camera-preview` 事件只传尺寸/时间戳元数据）；录制走常驻 `video-encoder`，队列满说明编码跟不上，计为丢弃；YOLO 队列容量为 1，推理没取走上帧就丢本次采样，配合门控触发。检测框由 `camera-detections` 事件交给前端 SVG 叠加，预览流本身始终是纯画面，MP4 也不写入检测框。
 
-RTSP 地址固定用 `rtsp_transport=tcp` 打开，读取线程带 interrupt callback 可立即打断，断线按 1→8 秒退避重连。分辨率取自码流，界面上的"录制帧率基准"只决定 MP4 时间戳。
+RTSP 地址固定用 `rtsp_transport=tcp` 打开，读取线程带 interrupt callback 可立即打断，断线按 1→8 秒退避重连。分辨率取自码流，界面上的"录制帧率基准"只决定编码器的帧率参数，录像时间戳使用实际采集时刻。
 
 后端位于 `src-tauri/src`：
 
@@ -161,15 +161,18 @@ powershell -ExecutionPolicy Bypass -File scripts/setup-ffmpeg.ps1
 pnpm tauri dev
 ```
 
-页面支持刷新设备、选择采集格式、打开预览、开始/停止录制和打开生成的 MP4。默认采集参数 `640x480 @ 30 FPS`，实际以摄像头返回格式为准，同等条件下优先 MJPEG 再由 nokhwa 解码为 RGB24。
+页面支持刷新设备、选择采集格式、打开预览、开始/停止录制和打开录制目录。默认采集参数 `640x480 @ 30 FPS`，实际以摄像头返回格式为准，同等条件下优先 MJPEG 再由 nokhwa 解码为 RGB24。
 
-录像默认写入：
+录像默认写入独立目录，每 30 分钟生成一个 fMP4 文件：
 
 ```text
-视频/LuffyWorkstation/recordings/recording-<时间戳>.mp4
+视频/LuffyWorkstation/recordings/recording-<时间戳>/
+├─ segment-0001.mp4
+├─ segment-0002.mp4
+└─ ...
 ```
 
-必须正常点击"停止录制"让编码器 drain 剩余 packet 并写完 MP4 trailer；强杀进程可能留下不可播放的文件。
+切换分段时不退出采集和编码线程，只收尾旧文件并重建编码上下文，保证新文件从关键帧开始。每个编码包写成独立 fragment，时间戳按采集时刻生成，丢帧不会压缩录像时长。正常停止仍会 drain 剩余 packet 并写完 trailer；异常退出时已完成的 fragment 无需 trailer 即可读取，末尾尚未写完的数据仍可能丢失。
 
 ## 打包（Windows MSI）
 
@@ -178,6 +181,8 @@ pnpm tauri build
 ```
 
 `bundle.targets` 固定为 `msi`。安装界面使用自定义 WiX 模板 `src-tauri/wix/main.wxs`，配 `wix/images/banner.bmp` 和 `dialog.bmp`；语言 `zh-CN`，可执行文件名为中文「视觉检测工作台.exe」，安装目录固定英文 `Luffy Workstation`（路径不含中文，规避运行库兼容问题）；桌面快捷方式与开始菜单条目用产品名。安装流程含「选择附加任务」页：**桌面快捷方式**与**登录后开机自启**（HKCU `Run` 键）由用户勾选决定，默认全勾选，取消则对应组件不安装；静默/被动安装按默认全装，卸载时自动移除。完成页保留「安装完成，启动『视觉检测工作台』」复选框（中文文案、默认勾选）。图标取 `bundle.icon` 中的 `icon.ico`。升级码固定，升级安装不会重复创建条目。
+
+主动完整卸载时提供「卸载选项」页，可分别勾选删除当前用户的资源缓存（`%LOCALAPPDATA%/com.luffy.luffy-workstation`）或用户配置与上传历史（`%APPDATA%/com.luffy.luffy-workstation`），**默认均保留**；录像目录及其他 Windows 用户的数据不受影响，升级卸载不显示该页也不清理。静默卸载默认保留，可用 `msiexec /x {产品代码} REMOVE_RESOURCES=1 REMOVE_USER_CONFIG=1` 显式开启。
 
 `bundle.resources` 映射：
 
@@ -198,8 +203,8 @@ pnpm tauri build
 | `get_preview_stream_url` | 返回 MJPEG 流地址，前端 `<img>` 直连                           |
 | `open_camera(request)`   | 打开设备，参数 `index/width/height/fps`                     |
 | `close_camera`           | 停止必要录制并释放设备、线程和编码上下文                                 |
-| `start_recording`        | 在当前预览上开始 MP4 录制                                      |
-| `stop_recording`         | 完成封装并返回路径、帧数、丢帧数和时长                                  |
+| `start_recording`        | 在当前预览上开始 fMP4 分段录制                                 |
+| `stop_recording`         | 完成封装并返回录制目录、段数、帧数、丢帧数和时长                       |
 | `get_camera_status`      | 查询 `idle/capturing/recording/stopping/error` 状态及检测快照 |
 | `start_monitoring`       | 按 config.json 参数启动条码监听                               |
 | `stop_monitoring`        | 停止监听并清空检测框                                           |
@@ -216,7 +221,7 @@ cargo check --manifest-path src-tauri/Cargo.toml
 pnpm build
 ```
 
-单元测试不依赖真实摄像头或条码模型；合成录像测试会实际调用 ffmpeg-next 生成 MP4 并校验 H.264 流与分辨率。手动验收：启动后确认预览持续更新；录制 5–10 秒并正常停止，打开 MP4 确认时长和画面，同时观察编码帧数与丢帧统计；启动监听后确认检测框与列表一致、停止后清空，且录像画面不含检测框；最后打一次 MSI，确认安装目录名、快捷方式名称、图标与 FFmpeg DLL 均正确。
+单元测试不依赖真实摄像头或条码模型；合成录像测试会实际调用 ffmpeg-next 生成 fMP4，校验 H.264 流、关键帧分段、分段 PTS 归零，以及不写最终 trailer 时已完成 fragment 的可读性。手动验收：启动后确认预览持续更新；录制 5–10 秒并正常停止，打开录制目录确认时长和画面，同时观察编码帧数与丢帧统计；启动监听后确认检测框与列表一致、停止后清空，且录像画面不含检测框；最后打一次 MSI，确认安装目录名、快捷方式名称、图标与 FFmpeg DLL 均正确。
 
 ## Linux 开机自启（可选）
 

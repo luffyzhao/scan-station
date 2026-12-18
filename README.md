@@ -60,7 +60,7 @@ worker 额外做一层连续重复抑制：记住上一次提交的条码文本�
 
 - **投递语义 at-least-once**：网络/超时/5xx/429 指数退避重试（默认 3 次，含首次），HTTP 2xx 即成功——业务 `status=error` 只影响界面着色与播报，不重试；其余 4xx 直接判终态失败。重试耗尽转死信，可用 `replay_dead_uploads` 手动重放（自动生成新 `eventId`）。
 - **端到端幂等**：请求头 `Idempotency-Key: base64(条码文本)`（文本可能含 GS1 控制字符，必须编码入头），客户端重试与服务端去重都靠它。
-- **响应展示**：回包 `message` 截断 50 字用 sherpa-onnx 离线 TTS 播报（VITS 中文模型，rodio 输出，独立线程，`voiceEnabled=false` 关闭）；`data`（`Record<string,string[]>`）各数组按 key 顺序收集为 tips（最多 5 条）显示在监听面板。
+- **响应展示**：回包 `message` 截断 50 字，由 sherpa-onnx 离线 TTS（VITS 中文模型）合成、rodio 播放；独立线程串行播报，`voiceEnabled=false` 关闭。`data`（`Record<string,string[]>`）各数组按 key 顺序收集为 tips（最多 5 条）显示在监听面板。
 - **上传地址热更新**：监听面板的「上传地址」保存后立即生效，无需重启；已入队任务发往新地址。其余高级项（Token、超时、退避、容量等）只手改 `config.json`，重启生效。Token 走 `Authorization: Bearer`，绝不回前端、不进日志。
 - **统计**：已上报 / 失败 / 跳过 / 积压 / 死信并入 `get_workbench_status` 的 `upload` 字段随状态轮询刷新，监听面板实时展示。
 
@@ -92,8 +92,7 @@ Rust 日志统一使用 `tracing`，同时输出到控制台和文件。文件�
 | `uploadedMessage`        | `已上传`  | 幂等命中时的播报文案（≤50 字）                                                                  |
 | `uploadDbFailOpen`       | `true`   | DB 写失败时是否仍照常 POST；`false` 则暂停消费等 DB 恢复                                          |
 | `voiceEnabled`           | `true`   | TTS 播报开关                                                                              |
-| `ttsBackend`             | `auto`   | 播报后端：`auto`（Win→SAPI，其余→sherpa）/ `sapi` / `sherpa`；Windows 恒用 SAPI                 |
-| `ttsModelDir`            | `models/tts-zh` | 非 Windows 的 sherpa-onnx 中文 VITS 模型目录，需含 `model.onnx` / `tokens.txt` / `lexicon.txt` |
+| `ttsModelDir`            | `models/sherpa-onnx-vits-zh-ll` | sherpa-onnx 中文 VITS 模型目录，需含 `model.onnx` / `tokens.txt` / `lexicon.txt` / `dict`；留空使用默认目录 |
 | `ttsSid`                 | `0`      | sherpa-onnx 说话人 ID                                                                      |
 | `ttsSpeed`               | `1.0`    | 语速，收敛到 `[0.5, 2.0]`                                                                   |
 
@@ -129,22 +128,15 @@ pnpm tauri dev
 
 - `setup-rust.sh` 安装 rustup、Tauri 2 的 webkit2gtk 等系统依赖、rodio 需要的 `libasound2-dev`，并把当前用户加入 `video` 组（**需重新登录生效**，否则打不开摄像头）。
 - `setup-ffmpeg.sh` 下载 BtbN 的 FFmpeg 8.0 linux64-gpl-shared 到 `.vendor/ffmpeg`（Ubuntu 自带的 6.1 与 `ffmpeg-next 9.1` 不兼容），并生成 `src-tauri/.cargo/config.toml`。
-- 依赖按平台切分：`cuda` feature 只在 Windows 编译，无 N 卡的 Linux 机器走 CPU；`sherpa-onnx` / `rodio` 只在非 Windows 编译。
+- 依赖按平台切分：`cuda` feature 只在 Windows 编译，无 N 卡的 Linux 机器走 CPU；`sherpa-onnx` / `rodio` 在 Windows 和 Linux 均启用，提供统一的离线中文播报。
 - 打包配置按平台自动合并：`tauri.windows.conf.json`（msi + FFmpeg DLL）、`tauri.linux.conf.json`（deb / AppImage）。
 - FFmpeg 与 libx264 为 GPL 构建，分发时需遵守对应许可证。
 
-#### Linux 中文播报模型（sherpa-onnx）
+## 中文语音播报（sherpa-onnx）
 
-非 Windows 默认用 sherpa-onnx 离线播报，需自备中文 VITS 模型。推荐 k2-fsa 官方 `vits-icefall-zh-aishell3`（Apache-2.0，约 30 MB，多说话人）：
+Windows 和 Linux 统一使用 sherpa-onnx 离线合成、rodio 播放。默认中文 VITS 模型已放在 `models/sherpa-onnx-vits-zh-ll`，包含 `model.onnx`、`tokens.txt`、`lexicon.txt` 和 `dict/`，并随安装包分发，通常无需另行下载。
 
-```bash
-mkdir -p models/tts-zh
-curl -fL -o /tmp/tts-zh.tar.bz2 \
-  https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-icefall-zh-aishell3.tar.bz2
-tar -xjf /tmp/tts-zh.tar.bz2 -C models/tts-zh --strip-components=1
-```
-
-该包含 `model.onnx` / `tokens.txt` / `lexicon.txt`，默认目录 `models/tts-zh` 即可直接用；换模型时改 `config.json` 的 `ttsModelDir`。模型缺失或音频设备打不开时播报静默禁用，不影响主流程。注意：引擎是 Apache-2.0，但**模型权重有各自许可证**，商用前核对所用模型的 LICENSE（部分中文模型为 CC-BY-NC 禁止商用）。
+需要换模型时，在 `config.json` 设置 `ttsModelDir`（绝对路径，或相对项目根的路径）；`ttsSid` 选择多说话人音色，`ttsSpeed` 调整语速。模型缺失、初始化失败或音频设备不可用时会记录错误并禁用播报，不影响识别、上传和录制。注意：sherpa-onnx 引擎是 Apache-2.0，但**模型权重有各自许可证**；仓库内默认模型由社区贡献，商用前需另行核实其训练数据与权重授权。
 
 ## 启动与初始化
 
@@ -168,7 +160,9 @@ powershell -ExecutionPolicy Bypass -File scripts/setup-ffmpeg.ps1
 pnpm tauri dev
 ```
 
-页面支持刷新设备、选择采集格式、打开预览、开始/停止录制和打开录制目录。A 默认请求 `1280×720 @ 30 FPS`，B 默认请求 `1920×1080 @ 30 FPS`，实际以摄像头返回格式为准，同等条件下优先 MJPEG 再由 nokhwa 解码为 RGB24。
+主界面用于监听通道 A 的预览、识别框和上传结果展示；「信号源」弹窗配置 A 的本机设备或 RTSP。顶栏「录制源」抽屉可动态添加、展开配置和移除录制源，每路独立开关摄像头、开始/停止录制并打开对应录像目录；顶栏状态会汇总已开启和正在录制的路数。「上传设置」与「运行日志」也从顶栏打开。
+
+A 默认请求 `1280×720 @ 30 FPS`，每个录制源默认请求 `1920×1080 @ 30 FPS`，实际以摄像头返回格式为准；可直接选择设备支持的采集格式，也可手动填写参数，修改在下次开启时生效。同等条件下优先 MJPEG 再由 nokhwa 解码为 RGB24。录制源 ID 与 RTSP 地址会持久化，本机设备选择和手动采集参数不跨重启恢复。
 
 录像按通道写入独立目录，避免多个 recorder 同时开始时互相覆盖；每 30 分钟生成一个 fMP4 文件：
 
@@ -194,6 +188,7 @@ pnpm tauri build
 `bundle.resources` 映射：
 
 - `models/barcode-yolo.onnx` → 安装目录下的 `models/`
+- `models/sherpa-onnx-vits-zh-ll/` → 安装目录下的同名模型目录，供默认中文播报使用
 - `.vendor/ffmpeg/bin` 下 7 个运行库 DLL → 与 exe 同级；`build.rs` 对它们加 `/DELAYLOAD`，进程启动时不做解析，首次调用才加载
 
 ## Tauri API
@@ -231,7 +226,7 @@ cargo check --manifest-path src-tauri/Cargo.toml
 pnpm build
 ```
 
-单元测试不依赖真实摄像头或条码模型；合成录像测试会实际调用 ffmpeg-next 生成 fMP4，另覆盖通道注册、角色限制、本机设备占用和双路 MJPEG 帧隔离。手动验收：分别打开 A/B，确认两路预览持续更新且时间戳不串；同时启动 A 监听与 B 录制，再分别停止/关闭其中一路，确认另一路不受影响；B 录制 5–10 秒后停止或直接关闭 B，打开录制目录确认时长、分段与画面，且录像不含检测框；最后打一次 MSI 做发布回归。
+单元测试不依赖真实摄像头或条码模型；合成录像测试会实际调用 ffmpeg-next 生成 fMP4，另覆盖通道注册、角色限制、本机设备占用和多路 MJPEG 帧隔离。手动验收：打开 A 与至少两路录制源，确认各路预览持续更新且时间戳不串；同时启动 A 监听与多路录制，再分别停止、关闭或移除其中一路，确认其他通道不受影响；录制 5–10 秒后停止或直接关闭录制源，打开对应目录确认时长、分段与画面，且录像不含检测框；打开运行日志抽屉确认级别统计和增量刷新；最后打一次 MSI 做发布回归。
 
 ## Linux 开机自启（可选）
 

@@ -1,5 +1,8 @@
 fn main() {
     println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
+    // 图标是打包资源，必须纳入变更监控。否则改完 icons/ 后 tauri-build
+    // 会复用 OUT_DIR 里缓存的图标资源，exe 内嵌的仍是旧图标，任务栏不更新。
+    println!("cargo:rerun-if-changed=icons");
     #[cfg(windows)]
     copy_ffmpeg_dlls();
     delay_load_ffmpeg_dlls();

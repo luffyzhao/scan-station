@@ -2,7 +2,9 @@
 //! 硬约束：
 //! - 监听线程只经 UploadProducer.try_send 进 Q1，任何下游故障都不反压；
 //! - DB 连接仅本线程持有，命令侧控制操作（重放死信/关停）走控制通道串行执行；
-//! - HTTP 2xx 即"投递成功"，业务 status 只影响展示与播报（成功边界，勿改）。
+//! - HTTP 2xx 即"投递成功"，业务 status 只影响展示与播报（成功边界，勿改）；
+//! - 播报只在终态：成功播回包 message、幂等命中播 uploaded_message、
+//!   终态失败播 failed_message、转死信播 dead_message；中间次重试不播报（避免刷屏）。
 
 use super::voice::{self, VoiceSink};
 use crate::data::config::AppConfig;
@@ -34,6 +36,8 @@ struct WorkerConfig {
     db_fail_open: bool,
     token: String,
     uploaded_message: String,
+    failed_message: String,
+    dead_message: String,
 }
 
 impl WorkerConfig {
@@ -46,6 +50,8 @@ impl WorkerConfig {
             db_fail_open: config.upload_db_fail_open,
             token: sanitize_header_value(&config.upload_token),
             uploaded_message: config.uploaded_message.clone(),
+            failed_message: config.upload_failed_message.clone(),
+            dead_message: config.upload_dead_message.clone(),
         }
     }
 }
@@ -316,6 +322,7 @@ fn apply_parsed(parsed: &ParsedResponse, stats: &UploadStats, voice: &VoiceSink)
 }
 
 /// DB 不可写时的直投（fail-open）：不持久化、不重试，投递结果只进统计与播报。
+/// 直投失败即终态（没有重试），一律播 failed_message。
 fn post_without_queue(
     candidate: &UploadCandidate,
     url: &str,
@@ -343,6 +350,7 @@ fn post_without_queue(
         PostOutcome::Retryable { reason, .. } | PostOutcome::Terminal { reason, .. } => {
             stats.failed.fetch_add(1, Ordering::Relaxed);
             stats.set_last_error(Some(reason));
+            voice.speak(&config.failed_message);
         }
     }
 }
@@ -513,6 +521,7 @@ fn process_job(
                 }
                 stats.set_last_error(Some(reason.clone()));
                 tracing::error!("上传重试耗尽转死信（{}）：{reason}", job.event_id);
+                voice.speak(&config.dead_message);
             } else {
                 let delay = retry_after_ms.unwrap_or_else(|| {
                     retry_delay_ms(config.retry_base_ms, config.retry_max_ms, attempts)
@@ -543,6 +552,7 @@ fn process_job(
             stats.failed.fetch_add(1, Ordering::Relaxed);
             stats.set_last_error(Some(reason.clone()));
             tracing::error!("上传终态失败（{}）：{reason}", job.event_id);
+            voice.speak(&config.failed_message);
         }
     }
     refresh_counts(Some(db), stats);
@@ -730,6 +740,119 @@ mod tests {
         };
         head.push(summary);
         head
+    }
+
+    /// 取一条已入队任务的落库结果，便于断言 worker 走的是哪条分支。
+    fn claimed_job(db: &UploadDb, event_id: &str) -> QueueJob {
+        let payload = serde_json::json!({"eventId":event_id,"text":"ABC123","format":"Code128"});
+        db.enqueue(event_id, &payload.to_string(), now_unix_ms())
+            .unwrap();
+        db.claim_ready(now_unix_ms())
+            .unwrap()
+            .expect("到点应取到任务")
+    }
+
+    fn test_worker_config(max_attempts: u32) -> WorkerConfig {
+        let config = AppConfig {
+            upload_max_attempts: max_attempts,
+            upload_retry_base_ms: 1,
+            upload_retry_max_ms: 1,
+            ..AppConfig::default()
+        };
+        WorkerConfig::from(&config)
+    }
+
+    fn open_test_db() -> (PathBuf, UploadDb) {
+        let path = std::env::temp_dir().join(format!(
+            "upload-worker-voice-{}-{}.sqlite3",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let db = UploadDb::open(&path).unwrap();
+        (path, db)
+    }
+
+    fn remove_test_db(path: &Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
+    }
+
+    /// 收下一条播报；超时视为"没有播报"。
+    fn next_speech(rx: &crossbeam_channel::Receiver<String>) -> Option<String> {
+        rx.recv_timeout(Duration::from_millis(500)).ok()
+    }
+
+    #[test]
+    fn terminal_failure_speaks_failed_message() {
+        let (path, db) = open_test_db();
+        let job = claimed_job(&db, "e-terminal");
+        let (voice, rx) = VoiceSink::for_test();
+        let stats = UploadStats::default();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/upload", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            stream
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+        });
+        let config = test_worker_config(3);
+        process_job(job, &db, &url, &config, &stats, &voice);
+        assert_eq!(next_speech(&rx).as_deref(), Some("上传失败"));
+        assert_eq!(stats.failed.load(Ordering::Relaxed), 1);
+        assert_eq!(db.counts().unwrap(), (0, 0));
+        drop(db);
+        remove_test_db(&path);
+    }
+
+    #[test]
+    fn retry_exhausted_to_dead_letter_is_announced() {
+        let (path, db) = open_test_db();
+        let job = claimed_job(&db, "e-dead");
+        let (voice, rx) = VoiceSink::for_test();
+        let stats = UploadStats::default();
+        let config = test_worker_config(1);
+        // 连接被拒 + 已达最大次数 → 死信。
+        process_job(
+            job,
+            &db,
+            "http://127.0.0.1:59998/upload",
+            &config,
+            &stats,
+            &voice,
+        );
+        assert_eq!(next_speech(&rx).as_deref(), Some("上传失败，已转死信"));
+        assert_eq!(stats.dead.load(Ordering::Relaxed), 1);
+        assert_eq!(db.counts().unwrap(), (0, 1));
+        drop(db);
+        remove_test_db(&path);
+    }
+
+    #[test]
+    fn scheduled_retry_is_not_announced() {
+        let (path, db) = open_test_db();
+        let job = claimed_job(&db, "e-retry");
+        let (voice, rx) = VoiceSink::for_test();
+        let stats = UploadStats::default();
+        // 还有重试额度：只退避重排，不播报（避免中间次失败刷屏）。
+        process_job(
+            job,
+            &db,
+            "http://127.0.0.1:59998/upload",
+            &test_worker_config(3),
+            &stats,
+            &voice,
+        );
+        assert_eq!(next_speech(&rx), None);
+        assert_eq!(stats.dead.load(Ordering::Relaxed), 0);
+        assert_eq!(db.counts().unwrap(), (1, 0));
+        drop(db);
+        remove_test_db(&path);
     }
 
     #[test]

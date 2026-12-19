@@ -63,6 +63,12 @@ pub struct AppConfig {
     /// L2 幂等命中时的播报文案（≤50 字）。
     #[serde(default = "default_uploaded_message")]
     pub uploaded_message: String,
+    /// 上传终态失败（4xx、直投失败）时的播报文案（≤50 字）。
+    #[serde(default = "default_upload_failed_message")]
+    pub upload_failed_message: String,
+    /// 重试耗尽转死信时的播报文案（≤50 字）。
+    #[serde(default = "default_upload_dead_message")]
+    pub upload_dead_message: String,
     /// DB 写失败时是否仍照常 POST（保可用）；false = 暂停消费等 DB 恢复。
     #[serde(default = "default_true")]
     pub upload_db_fail_open: bool,
@@ -122,6 +128,28 @@ fn default_uploaded_message() -> String {
     "已上传".into()
 }
 
+fn default_upload_failed_message() -> String {
+    "上传失败".into()
+}
+
+fn default_upload_dead_message() -> String {
+    "上传失败，已转死信".into()
+}
+
+/// 播报文案收敛：去首尾空白、截 50 字，空则回退默认。返回是否改动。
+fn normalize_message(field: &mut String, default: fn() -> String) -> bool {
+    let truncated: String = field.trim().chars().take(50).collect();
+    if truncated.is_empty() {
+        *field = default();
+        true
+    } else if truncated != *field {
+        *field = truncated;
+        true
+    } else {
+        false
+    }
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -142,6 +170,8 @@ impl Default for AppConfig {
             upload_queue_capacity: default_upload_queue_capacity(),
             upload_token: String::new(),
             uploaded_message: default_uploaded_message(),
+            upload_failed_message: default_upload_failed_message(),
+            upload_dead_message: default_upload_dead_message(),
             upload_db_fail_open: true,
             voice_enabled: true,
             tts_model_dir: String::new(),
@@ -269,15 +299,12 @@ impl AppConfig {
             changed = true;
         }
         // 播报文案统一受 50 字硬上限约束（与响应 message 同一口径）。
-        let message = self.uploaded_message.trim().to_string();
-        let truncated: String = message.chars().take(50).collect();
-        if truncated.is_empty() {
-            self.uploaded_message = default_uploaded_message();
-            changed = true;
-        } else if truncated != self.uploaded_message {
-            self.uploaded_message = truncated;
-            changed = true;
-        }
+        changed |= normalize_message(&mut self.uploaded_message, default_uploaded_message);
+        changed |= normalize_message(
+            &mut self.upload_failed_message,
+            default_upload_failed_message,
+        );
+        changed |= normalize_message(&mut self.upload_dead_message, default_upload_dead_message);
         // 语速收敛到 [0.5, 2.0]，NaN/越界回退默认。
         if !self.tts_speed.is_finite() || !(0.5..=2.0).contains(&self.tts_speed) {
             self.tts_speed = default_tts_speed();
@@ -348,6 +375,21 @@ mod tests {
             serde_json::from_str(r#"{"recorderIds":[],"rtspUrls":{}}"#).unwrap();
         empty.normalize();
         assert!(empty.recorder_ids.is_empty());
+    }
+
+    #[test]
+    fn failed_and_dead_messages_default_when_missing_and_normalize_when_invalid() {
+        let missing: AppConfig = serde_json::from_str(r#"{"rtspUrls":{}}"#).unwrap();
+        assert_eq!(missing.upload_failed_message, "上传失败");
+        assert_eq!(missing.upload_dead_message, "上传失败，已转死信");
+
+        let mut config: AppConfig = serde_json::from_str(
+            r#"{"uploadFailedMessage":"  ","uploadDeadMessage":"订单上传失败，请人工重传"}"#,
+        )
+        .unwrap();
+        assert!(config.normalize());
+        assert_eq!(config.upload_failed_message, "上传失败");
+        assert_eq!(config.upload_dead_message, "订单上传失败，请人工重传");
     }
 
     #[test]

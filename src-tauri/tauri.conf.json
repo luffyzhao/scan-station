@@ -31,7 +31,7 @@
   "bundle": {
     "active": true,
     "resources": {
-      "../models/barcode-yolo.onnx": "models/barcode-yolo.onnx",
+      "../models/barcode-yolo-1280.onnx": "models/barcode-yolo-1280.onnx",
       "../models/sherpa-onnx-vits-zh-ll": "models/sherpa-onnx-vits-zh-ll"
     },
     "icon": [

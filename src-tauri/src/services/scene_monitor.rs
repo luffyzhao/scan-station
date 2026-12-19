@@ -109,7 +109,7 @@ mod tests {
 
     #[test]
     fn scene_monitor_samples_yolo_window_not_whole_frame() {
-        // 1920×1080 的 YOLO 窗口是居中 640×640；边缘变化不该唤醒 YOLO。
+        // 1920×1080 的 YOLO 窗口是居中 1280×1080；边缘变化不该唤醒 YOLO。
         let mut scene = SceneMonitor::new();
         let mut base = vec![0u8; 1920 * 1080 * 3];
         let frame_from = |data: &[u8]| RgbFrame {

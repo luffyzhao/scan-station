@@ -15,7 +15,7 @@ export function useMonitor(camera: CameraChannelContext) {
   });
   const frameWidth = computed(() => status.value.width ?? camera.draft.width);
   const frameHeight = computed(() => status.value.height ?? camera.draft.height);
-  const showScanWindow = computed(() => Math.max(frameWidth.value, frameHeight.value) > 640);
+  const showScanWindow = computed(() => Math.max(frameWidth.value, frameHeight.value) > 1280);
   const monitorModeText = computed(() =>
     status.value.monitor.mode === "roi"
       ? "ROI 跟踪"

@@ -6,7 +6,7 @@ Vue 3 + TypeScript + Tauri 2 多摄像头桌面应用。固定通道 `a` 负责�
 
 | 主界面 | 录制源 | 运行日志 |
 | --- | --- | --- |
-| ![主界面：A 实时预览、640×640 识别区、YOLO/ROI 状态与上传链路](./static/screenshots/main-live.png) | ![录制源抽屉：独立预览、信号源配置、添加移除与多路录制](./static/screenshots/recorders-drawer.png) | ![运行日志抽屉：级别统计、毫秒时间、模块与增量日志](./static/screenshots/logs-drawer.png) |
+| ![主界面：A 实时预览、1280×1280 识别区、YOLO/ROI 状态与上传链路](./static/screenshots/main-live.png) | ![录制源抽屉：独立预览、信号源配置、添加移除与多路录制](./static/screenshots/recorders-drawer.png) | ![运行日志抽屉：级别统计、毫秒时间、模块与增量日志](./static/screenshots/logs-drawer.png) |
 
 | 监听信号源 | 上传设置 |
 | --- | --- |
@@ -31,13 +31,13 @@ RTSP 地址固定用 `rtsp_transport=tcp` 打开，读取线程带 interrupt cal
 
 ## 条码监听
 
-模型放到 `models/barcode-yolo.onnx`。可用 [Ultralytics Platform](https://platform.ultralytics.com/) 训练并导出目标检测 ONNX：
+模型放到 `models/barcode-yolo-1280.onnx`（输入 1280×1280）。可用 [Ultralytics Platform](https://platform.ultralytics.com/) 训练并导出目标检测 ONNX：
 
 ```bash
 yolo export model=your-barcode-model.pt format=onnx
 ```
 
-推理用 `ultralytics-inference`（编译期启用 `cuda` feature）：有 NVIDIA GPU 时自动走 CUDA，否则 CPU。模型在启动自检阶段预热一次并常驻缓存，监听线程直接复用。识别区固定居中，任一维超过 640 像素才裁剪（如 1920×1080 → 居中 640×640），不需要额外配置。
+推理用 `ultralytics-inference`（编译期启用 `cuda` feature）：有 NVIDIA GPU 时自动走 CUDA，否则 CPU。模型在启动自检阶段预热一次并常驻缓存，监听线程直接复用。识别区固定居中，任一维超过 1280 像素才裁剪（如 2560×1440 → 居中 1280×1280），不需要额外配置。
 
 YOLO 采用门控触发：时间冷却 + 空检出退避 + 场景变化打断 + 推理预算保护，不是固定每 N 帧全图推理。预览画面以 SVG 叠加检测框（类别、置信度、解码文本）。
 
@@ -76,7 +76,7 @@ Rust 日志统一使用 `tracing`，同时输出到控制台和文件。文件�
 
 | 字段             | 默认                         | 说明                                                                             |
 | -------------- | -------------------------- | ------------------------------------------------------------------------------ |
-| `modelPath`    | `models/barcode-yolo.onnx` | 模型路径；相对路径依次从项目根、`models/`、`src-tauri` 查找，找不到时交给 ultralytics-inference 按官方模型名处理 |
+| `modelPath`    | `models/barcode-yolo-1280.onnx` | 模型路径；相对路径依次从项目根、`models/`、`src-tauri` 查找，找不到时交给 ultralytics-inference 按官方模型名处理 |
 | `confidence`   | —                          | 检测置信度阈值                                                                        |
 | `iou`          | —                          | NMS IoU 阈值                                                                     |
 | `rtspUrls`      | `{}`                          | 按 `channelId` 保存各通道 RTSP 地址；旧 `rtspUrl` 自动迁移到 `a` |
@@ -187,7 +187,7 @@ pnpm tauri build
 
 `bundle.resources` 映射：
 
-- `models/barcode-yolo.onnx` → 安装目录下的 `models/`
+- `models/barcode-yolo-1280.onnx` → 安装目录下的 `models/`
 - `models/sherpa-onnx-vits-zh-ll/` → 安装目录下的同名模型目录，供默认中文播报使用
 - `.vendor/ffmpeg/bin` 下 7 个运行库 DLL → 与 exe 同级；`build.rs` 对它们加 `/DELAYLOAD`，进程启动时不做解析，首次调用才加载
 

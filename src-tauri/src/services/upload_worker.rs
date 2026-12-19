@@ -753,12 +753,11 @@ mod tests {
     }
 
     fn test_worker_config(max_attempts: u32) -> WorkerConfig {
-        let config = AppConfig {
-            upload_max_attempts: max_attempts,
-            upload_retry_base_ms: 1,
-            upload_retry_max_ms: 1,
-            ..AppConfig::default()
-        };
+        // AppConfig 含旧版私有迁移字段，不能用结构体更新语法，改在 default 上赋值。
+        let mut config = AppConfig::default();
+        config.upload_max_attempts = max_attempts;
+        config.upload_retry_base_ms = 1;
+        config.upload_retry_max_ms = 1;
         WorkerConfig::from(&config)
     }
 

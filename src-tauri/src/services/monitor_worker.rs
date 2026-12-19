@@ -142,7 +142,7 @@ fn run_inference(
             Ok(frame) => {
                 let now = Instant::now();
                 let scene_changed = scene.changed(&frame);
-                // 固定居中的识别区（每维上限 640）：越窗判定与 YOLO 裁剪共用同一窗口。
+                // 固定居中的识别区（每维上限 1280）：越窗判定与 YOLO 裁剪共用同一窗口。
                 let scan_window = centered_scan_window(frame.width, frame.height);
 
                 // 1) 逐 Track ROI 解码：解码只更新内容字段，失败不删 Track。

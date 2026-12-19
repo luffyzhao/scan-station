@@ -11,7 +11,7 @@
       }
     },
     "resources": {
-      "../models/barcode-yolo.onnx": "models/barcode-yolo.onnx",
+      "../models/barcode-yolo-1280.onnx": "models/barcode-yolo-1280.onnx",
       "../.vendor/ffmpeg/bin/avcodec-62.dll": "avcodec-62.dll",
       "../.vendor/ffmpeg/bin/avdevice-62.dll": "avdevice-62.dll",
       "../.vendor/ffmpeg/bin/avfilter-11.dll": "avfilter-11.dll",

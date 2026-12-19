@@ -16,7 +16,7 @@ const emit = defineEmits<{ dismissAlert: []; openSource: [] }>();
 const { previewUrl, detections, status, cameraOpen, canOpen, busy, operation, frameText, previewTimestamp } = props.a;
 const { frameWidth, frameHeight, showScanWindow, monitorRunning, monitorStateText, monitorModeText, lastInferenceText } = props.monitor;
 const uploadSnap = props.upload.upload;
-const MAX_SCAN_WINDOW = 640;
+const MAX_SCAN_WINDOW = 1280;
 
 const windowPx = computed(() => {
   const width = Math.min(MAX_SCAN_WINDOW, frameWidth.value);

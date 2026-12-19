@@ -8,7 +8,7 @@
       }
     },
     "resources": {
-      "../models/barcode-yolo.onnx": "models/barcode-yolo.onnx"
+      "../models/barcode-yolo-1280.onnx": "models/barcode-yolo-1280.onnx"
     }
   }
 }

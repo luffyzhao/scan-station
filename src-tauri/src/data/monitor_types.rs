@@ -21,12 +21,12 @@ impl From<&AppConfig> for MonitorRequest {
     }
 }
 
-/// YOLO 识别区上限：子窗口每维最大 640 像素。
-pub const MAX_SCAN_WINDOW: u32 = 640;
+/// YOLO 识别区上限：子窗口每维最大 1280 像素，与模型输入 1280×1280 对齐。
+pub const MAX_SCAN_WINDOW: u32 = 1280;
 
-/// 固定居中的 YOLO 识别区：任一维超过 640 才裁剪，窗口逐维取 min(640, 帧尺寸)，
-/// 如 1920×1080 → 居中 640×640，1920×360 → 居中 640×360；
-/// 整幅落在 640×640 内（如 640×360）则返回 None，整帧送检。
+/// 固定居中的 YOLO 识别区：任一维超过 1280 才裁剪，窗口逐维取 min(1280, 帧尺寸)，
+/// 如 2560×1440 → 居中 1280×1280，2560×720 → 居中 1280×720；
+/// 整幅落在 1280×1280 内（如 1280×720）则返回 None，整帧送检。
 pub fn centered_scan_window(frame_width: u32, frame_height: u32) -> Option<(u32, u32, u32, u32)> {
     if frame_width <= MAX_SCAN_WINDOW && frame_height <= MAX_SCAN_WINDOW {
         return None;
@@ -42,7 +42,7 @@ pub fn centered_scan_window(frame_width: u32, frame_height: u32) -> Option<(u32,
 }
 
 pub(crate) fn default_model_path() -> String {
-    "models/barcode-yolo.onnx".into()
+    "models/barcode-yolo-1280.onnx".into()
 }
 
 pub(crate) const fn default_confidence() -> f32 {
@@ -266,20 +266,23 @@ mod tests {
     }
 
     #[test]
-    fn centered_scan_window_caps_each_dimension_at_640() {
-        // 1920×1080 → 居中固定 640×640。
-        assert_eq!(centered_scan_window(1920, 1080), Some((640, 220, 640, 640)));
-        // 只有一维超限：另一维取整帧，如 1920×360 → 居中 640×360。
-        assert_eq!(centered_scan_window(1920, 360), Some((640, 0, 640, 360)));
+    fn centered_scan_window_caps_each_dimension_at_1280() {
+        // 2560×1440 → 居中固定 1280×1280。
+        assert_eq!(
+            centered_scan_window(2560, 1440),
+            Some((640, 80, 1280, 1280))
+        );
+        // 只有一维超限：另一维取整帧，如 2560×720 → 居中 1280×720。
+        assert_eq!(centered_scan_window(2560, 720), Some((640, 0, 1280, 720)));
         // 奇数宽度居中向左取整。
-        assert_eq!(centered_scan_window(641, 640), Some((0, 0, 640, 640)));
+        assert_eq!(centered_scan_window(1281, 1280), Some((0, 0, 1280, 1280)));
     }
 
     #[test]
     fn small_frame_uses_whole_image() {
-        // 整幅落在 640×640 内（如 640×360）直接整帧送 YOLO。
-        assert_eq!(centered_scan_window(640, 360), None);
-        assert_eq!(centered_scan_window(640, 640), None);
-        assert_eq!(centered_scan_window(320, 240), None);
+        // 整幅落在 1280×1280 内（如 1280×720）直接整帧送 YOLO。
+        assert_eq!(centered_scan_window(1280, 720), None);
+        assert_eq!(centered_scan_window(1280, 1280), None);
+        assert_eq!(centered_scan_window(640, 480), None);
     }
 }

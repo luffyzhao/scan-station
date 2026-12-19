@@ -7,7 +7,7 @@ use std::sync::Arc;
 use ultralytics_inference::YOLOModel;
 
 /// 对一帧做 YOLO 检出。window 为帧像素坐标 (x, y, width, height) 的识别区子窗口
-/// （固定居中、每维上限 640，见 centered_scan_window）；None 表示整幅送检
+/// （固定居中、每维上限 1280，见 centered_scan_window）；None 表示整幅送检
 /// （小分辨率视频帧与上传图片：角落的条码也不能漏）。
 pub(super) fn predict_frame(
     model: &mut YOLOModel,
@@ -180,9 +180,9 @@ mod tests {
 
     #[test]
     fn scan_window_detection_maps_back_to_full_frame() {
-        // 800×600 帧的居中识别区：宽超 640 → (80, 0, 640, 600)。
-        let window = centered_scan_window(800, 600).expect("800×600 应裁剪识别区");
-        assert_eq!(window, (80, 0, 640, 600));
+        // 2000×600 帧的居中识别区：宽超 1280 → (360, 0, 1280, 600)。
+        let window = centered_scan_window(2000, 600).expect("2000×600 应裁剪识别区");
+        assert_eq!(window, (360, 0, 1280, 600));
         let origin = [window.0 as f32, window.1 as f32];
         // 窗口内检出框 (10, 20, 110, 120)，加原点偏移映射回原图。
         let detection = BarcodeDetection::from_xyxy(
@@ -195,10 +195,10 @@ mod tests {
             0.9,
             0,
             "qr".into(),
-            800,
+            2000,
             600,
         );
-        assert_eq!(detection.x, 90.0);
+        assert_eq!(detection.x, 370.0);
         assert_eq!(detection.y, 20.0);
         assert_eq!(detection.width, 100.0);
         assert_eq!(detection.height, 100.0);

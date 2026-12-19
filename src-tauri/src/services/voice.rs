@@ -33,6 +33,13 @@ impl VoiceSink {
             let _ = tx.try_send(text.to_string());
         }
     }
+
+    /// 测试用：不起 TTS 线程，接收端可断言实际投递的播报文本。
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (Self, Receiver<String>) {
+        let (tx, rx) = bounded(VOICE_QUEUE_CAP);
+        (Self { tx: Some(tx) }, rx)
+    }
 }
 
 pub fn start(config: &AppConfig) -> VoiceSink {

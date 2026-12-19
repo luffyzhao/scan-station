@@ -4,13 +4,13 @@ Vue 3 + TypeScript + Tauri 2 多摄像头桌面应用。固定通道 `a` 负责�
 
 ## 界面截图
 
-| 主界面 | 运行日志 |
-| --- | --- |
-| ![主界面：预览 + 识别区 + 检测框叠加，左上监听 HUD、右上上传链路状态](./static/screenshots/main-live.png) | ![运行日志抽屉展示 tracing 日志](./static/screenshots/monitor-records.png) |
+| 主界面 | 录制源 | 运行日志 |
+| --- | --- | --- |
+| ![主界面：A 实时预览、640×640 识别区、YOLO/ROI 状态与上传链路](./static/screenshots/main-live.png) | ![录制源抽屉：独立预览、信号源配置、添加移除与多路录制](./static/screenshots/recorders-drawer.png) | ![运行日志抽屉：级别统计、毫秒时间、模块与增量日志](./static/screenshots/logs-drawer.png) |
 
-| 信号源 | 上传设置 |
+| 监听信号源 | 上传设置 |
 | --- | --- |
-| ![信号源配置：本机设备 / 网络 RTSP，采集格式与手动参数](./static/screenshots/modal-source.png) | ![上传设置：地址热更新与实时统计（已上报/失败/跳过/积压/死信）](./static/screenshots/modal-upload.png) |
+| ![监听信号源：A 的本机设备或 RTSP、采集格式与手动参数](./static/screenshots/modal-source.png) | ![上传设置：地址热更新与已上报、失败、跳过、积压、死信统计](./static/screenshots/modal-upload.png) |
 
 ## 摄像头链路
 
@@ -60,7 +60,7 @@ worker 额外做一层连续重复抑制：记住上一次提交的条码文本�
 
 - **投递语义 at-least-once**：网络/超时/5xx/429 指数退避重试（默认 3 次，含首次），HTTP 2xx 即成功——业务 `status=error` 只影响界面着色与播报，不重试；其余 4xx 直接判终态失败。重试耗尽转死信，可用 `replay_dead_uploads` 手动重放（自动生成新 `eventId`）。
 - **端到端幂等**：请求头 `Idempotency-Key: base64(条码文本)`（文本可能含 GS1 控制字符，必须编码入头），客户端重试与服务端去重都靠它。
-- **响应展示**：回包 `message` 截断 50 字，由 sherpa-onnx 离线 TTS（VITS 中文模型）合成、rodio 播放；独立线程串行播报，`voiceEnabled=false` 关闭。`data`（`Record<string,string[]>`）各数组按 key 顺序收集为 tips（最多 5 条）显示在监听面板。
+- **响应展示**：回包 `message` 截断 50 字，由 sherpa-onnx 离线 TTS（VITS 中文模型）合成、rodio 播放；独立线程串行播报，`voiceEnabled=false` 关闭。播报只在终态发生：成功播回包 `message`、幂等命中播 `uploadedMessage`、终态失败播 `uploadFailedMessage`、重试耗尽转死信播 `uploadDeadMessage`，中间次重试不播报。`data`（`Record<string,string[]>`）各数组按 key 顺序收集为 tips（最多 5 条）显示在监听面板。
 - **上传地址热更新**：监听面板的「上传地址」保存后立即生效，无需重启；已入队任务发往新地址。其余高级项（Token、超时、退避、容量等）只手改 `config.json`，重启生效。Token 走 `Authorization: Bearer`，绝不回前端、不进日志。
 - **统计**：已上报 / 失败 / 跳过 / 积压 / 死信并入 `get_workbench_status` 的 `upload` 字段随状态轮询刷新，监听面板实时展示。
 
@@ -90,6 +90,8 @@ Rust 日志统一使用 `tracing`，同时输出到控制台和文件。文件�
 | `uploadQueueCapacity`    | `256`    | 内存事件队列容量                                                                            |
 | `uploadToken`            | 空       | Bearer Token；只手改此文件，不回前端、不进日志                                                     |
 | `uploadedMessage`        | `已上传`  | 幂等命中时的播报文案（≤50 字）                                                                  |
+| `uploadFailedMessage`    | `上传失败` | 上传终态失败（4xx、直投失败）时的播报文案（≤50 字）                                                  |
+| `uploadDeadMessage`      | `上传失败，已转死信` | 重试耗尽转死信时的播报文案（≤50 字）                                                          |
 | `uploadDbFailOpen`       | `true`   | DB 写失败时是否仍照常 POST；`false` 则暂停消费等 DB 恢复                                          |
 | `voiceEnabled`           | `true`   | TTS 播报开关                                                                              |
 | `ttsModelDir`            | `models/sherpa-onnx-vits-zh-ll` | sherpa-onnx 中文 VITS 模型目录，需含 `model.onnx` / `tokens.txt` / `lexicon.txt` / `dict`；留空使用默认目录 |
@@ -148,8 +150,6 @@ Windows 和 Linux 统一使用 sherpa-onnx 离线合成、rodio 播放。默认�
 4. 设备枚举：提前枚举本机摄像头并缓存，主界面装载时复用。
 
 自检失败会停在初始化覆盖层并显示错误，可重试或跳过进入主界面；模型/设备缺失只告警，不阻塞启动。完成后覆盖层硬切到主界面，初始化阶段会展示 AGPL-3.0 / GPL 依赖许可提示。
-
-![初始化失败：可重试或跳过检查进入主界面](./static/screenshots/init-failed.png)
 
 启动命令：
 

@@ -100,8 +100,10 @@ $config = @"
 [env]
 FFMPEG_DIR = { value = ".vendor/ffmpeg", relative = true }
 LIBCLANG_PATH = '$libclangToml'
+SHERPA_ONNX_ARCHIVE_DIR = { value = ".vendor/sherpa-onnx", relative = true }
 "@
-Set-Content -Path (Join-Path $configDir "config.toml") -Value $config -Encoding utf8
+# 必须无 BOM 写出：Windows PowerShell 5.1 的 Set-Content -Encoding utf8 会带 BOM。
+[System.IO.File]::WriteAllText((Join-Path $configDir "config.toml"), $config, [System.Text.UTF8Encoding]::new($false))
 Write-Host "FFmpeg: $ffmpegDir"
 Write-Host "libclang: $libclangDir"
 Write-Host "FFmpeg build dependencies are ready."

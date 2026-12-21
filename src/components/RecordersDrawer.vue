@@ -1,57 +1,34 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import RecordingSourceCard from "./RecordingSourceCard.vue";
-import { errorText, type WorkbenchContext } from "../composables/useCamera";
+import RecorderSourceModal from "./RecorderSourceModal.vue";
+import RecorderRemoveModal from "./RecorderRemoveModal.vue";
+import type { WorkbenchContext } from "../composables/useCamera";
 import { useDialogFocus } from "../composables/useDialogFocus";
 
 const props = defineProps<{ open: boolean; workbench: WorkbenchContext }>();
 const emit = defineEmits<{ close: [] }>();
 const root = ref<HTMLElement | null>(null);
 const list = ref<HTMLElement | null>(null);
-const expandedId = ref(props.workbench.recorders.value[0]?.channelId ?? "");
-const removingId = ref("");
-const actionError = ref("");
-useDialogFocus(() => props.open, root, () => emit("close"));
+// editingId：null 关闭，"" 添加模式，其余为对应录制源；removingId：待确认移除的录制源。
+const editingId = ref<string | null>(null);
+const removingId = ref<string | null>(null);
+const subModalOpen = computed(() => editingId.value !== null || removingId.value !== null);
+// 子弹窗打开时抽屉不再响应 Esc / Tab，避免两层同时抢焦点。
+useDialogFocus(() => props.open && !subModalOpen.value, root, () => emit("close"));
 
 watch(
   () => props.open,
   (open) => {
-    if (!open) return;
-    actionError.value = "";
-    if (!props.workbench.recorders.value.some((item) => item.channelId === expandedId.value)) {
-      expandedId.value = props.workbench.recorders.value[0]?.channelId ?? "";
-    }
+    if (open) return;
+    editingId.value = null;
+    removingId.value = null;
   },
 );
 
-async function addRecorder() {
-  if (props.workbench.addingRecorder.value) return;
-  actionError.value = "";
-  try {
-    const channelId = await props.workbench.addRecorder();
-    if (!channelId) return;
-    expandedId.value = channelId;
-    await nextTick();
-    if (list.value) list.value.scrollTop = list.value.scrollHeight;
-  } catch (error) {
-    actionError.value = errorText(error);
-  }
-}
-
-async function removeRecorder(channelId: string) {
-  if (removingId.value) return;
-  removingId.value = channelId;
-  actionError.value = "";
-  try {
-    await props.workbench.removeRecorder(channelId);
-    if (expandedId.value === channelId) {
-      expandedId.value = props.workbench.recorders.value[0]?.channelId ?? "";
-    }
-  } catch (error) {
-    actionError.value = errorText(error);
-  } finally {
-    removingId.value = "";
-  }
+async function onAdded() {
+  await nextTick();
+  if (list.value) list.value.scrollTop = list.value.scrollHeight;
 }
 </script>
 
@@ -67,18 +44,14 @@ async function removeRecorder(channelId: string) {
         <div><span>录制设置</span><strong>采集 · MJPEG</strong></div>
         <p>输出 H.264 · fMP4 · 分段录制</p>
       </div>
-      <p v-if="actionError" class="mrec-action-error" role="alert">{{ actionError }}</p>
       <div v-if="workbench.recorders.value.length" ref="list" class="mrec-list">
         <RecordingSourceCard
-          v-for="(camera, index) in workbench.recorders.value"
+          v-for="camera in workbench.recorders.value"
           :key="camera.channelId"
           :camera="camera"
-          :index="index"
           :active="open"
-          :expanded="expandedId === camera.channelId"
-          :removing="removingId === camera.channelId"
-          @toggle="expandedId = expandedId === camera.channelId ? '' : camera.channelId"
-          @remove="removeRecorder(camera.channelId)"
+          @edit="editingId = camera.channelId"
+          @remove="removingId = camera.channelId"
         />
       </div>
       <div v-else class="mrec-empty">
@@ -87,14 +60,27 @@ async function removeRecorder(channelId: string) {
         <span>从下方添加本机设备或网络 RTSP。</span>
       </div>
       <footer class="mrec-foot">
-        <button class="ui-button ui-button-primary ui-button-full" type="button" :disabled="workbench.addingRecorder.value || Boolean(removingId)" @click="addRecorder">
+        <button class="ui-button ui-button-primary ui-button-full" type="button" @click="editingId = ''">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
-          {{ workbench.addingRecorder.value ? "正在添加…" : "添加录制源" }}
+          添加录制源
         </button>
         <span>支持多路同时录制 · 每路独立配置</span>
       </footer>
     </aside>
   </div>
+  <RecorderSourceModal
+    :open="editingId !== null"
+    :workbench="workbench"
+    :channel-id="editingId ?? ''"
+    @close="editingId = null"
+    @added="onAdded"
+  />
+  <RecorderRemoveModal
+    :open="removingId !== null"
+    :workbench="workbench"
+    :channel-id="removingId ?? ''"
+    @close="removingId = null"
+  />
 </template>
 
 <style scoped>
@@ -113,7 +99,6 @@ async function removeRecorder(channelId: string) {
 .mrec-settings span { color: var(--color-ink-2); font-size: var(--text-xs); font-weight: 600; }
 .mrec-settings strong { color: var(--color-accent-ink); font: 600 var(--text-xs)/1.4 var(--font-mono); }
 .mrec-settings p { margin-top: var(--space-1); color: var(--color-ink-3); font: 500 var(--text-xs)/1.4 var(--font-mono); }
-.mrec-action-error { flex: none; padding: var(--space-2) var(--space-3); border-bottom: var(--border-w) solid var(--color-line); color: var(--color-accent-ink); font-size: var(--text-xs); overflow-wrap: anywhere; }
 .mrec-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .mrec-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-2); padding: var(--space-5); color: var(--color-ink-3); text-align: center; }
 .mrec-empty svg { width: 32px; height: 32px; margin-bottom: var(--space-2); }

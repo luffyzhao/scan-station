@@ -6,7 +6,26 @@ fn main() {
     #[cfg(windows)]
     copy_ffmpeg_dlls();
     delay_load_ffmpeg_dlls();
+    linux_ffmpeg_rpath();
     tauri_build::build()
+}
+
+/// Linux 下 ffmpeg-sys-next 只输出链接期的 `-L`，不写 rpath。
+/// BtbN 的 .so 放在 .vendor/ffmpeg/lib，不在 ld.so 默认搜索路径，
+/// 编译能过但启动即报 `libavcodec.so.62: cannot open shared object file`。
+/// 给最终二进制补 rpath，让 target/debug 与 cargo run 直接可运行。
+fn linux_ffmpeg_rpath() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+        return;
+    }
+    let Ok(ffmpeg_dir) = std::env::var("FFMPEG_DIR") else {
+        return;
+    };
+    let lib_dir = std::path::Path::new(&ffmpeg_dir).join("lib");
+    let Ok(absolute) = std::fs::canonicalize(&lib_dir) else {
+        return;
+    };
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", absolute.display());
 }
 
 /// 安装布局把 FFmpeg 运行库放在 exe 同级目录（见 tauri.conf.json

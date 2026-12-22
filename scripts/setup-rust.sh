@@ -50,7 +50,9 @@ run_sudo apt-get install -y --no-install-recommends \
   libwebkit2gtk-4.1-dev \
   librsvg2-dev \
   libayatana-appindicator3-dev \
-  libasound2-dev
+  libasound2-dev \
+  pkg-config \
+  libssl-dev
 
 # 3. V4L2 摄像头：把当前用户加进 video 组，普通用户才能打开 /dev/video*。
 if getent group video >/dev/null 2>&1; then

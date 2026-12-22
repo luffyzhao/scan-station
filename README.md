@@ -61,8 +61,91 @@ worker 额外做一层连续重复抑制：记住上一次提交的条码文本�
 - **投递语义 at-least-once**：网络/超时/5xx/429 指数退避重试（默认 3 次，含首次），HTTP 2xx 即成功——业务 `status=error` 只影响界面着色与播报，不重试；其余 4xx 直接判终态失败。重试耗尽转死信，可用 `replay_dead_uploads` 手动重放（自动生成新 `eventId`）。
 - **端到端幂等**：请求头 `Idempotency-Key: base64(条码文本)`（文本可能含 GS1 控制字符，必须编码入头），客户端重试与服务端去重都靠它。
 - **响应展示**：回包 `message` 截断 50 字，由 sherpa-onnx 离线 TTS（VITS 中文模型）合成、rodio 播放；独立线程串行播报，`voiceEnabled=false` 关闭。播报只在终态发生：成功播回包 `message`、幂等命中播 `uploadedMessage`、终态失败播 `uploadFailedMessage`、重试耗尽转死信播 `uploadDeadMessage`，中间次重试不播报。`data`（`Record<string,string[]>`）各数组按 key 顺序收集为 tips（最多 5 条）显示在监听面板。
-- **上传地址热更新**：监听面板的「上传地址」保存后立即生效，无需重启；已入队任务发往新地址。其余高级项（Token、超时、退避、容量等）只手改 `config.json`，重启生效。Token 走 `Authorization: Bearer`，绝不回前端、不进日志。
+- **上传地址热更新**：监听面板的「上传地址」保存后立即生效，无需重启；已入队任务发往新地址。其余高级项（deviceSecret、Token、超时、退避、容量等）只手改 `config.json`，重启生效，绝不回前端、不进日志。
+- **设备加签鉴权**：见下方「设备加签鉴权」小节。
 - **统计**：已上报 / 失败 / 跳过 / 积压 / 死信并入 `get_workbench_status` 的 `upload` 字段随状态轮询刷新，监听面板实时展示。
+
+### 设备加签鉴权
+
+把上传请求绑定到具体机器，避免静态 Bearer Token 被抄走后到处复用。启用流程：
+
+1. 打开「上传设置」，复制**本机机器码**（`get_device_auth_info` 命令，格式 `XXXX-XXXX-XXXX-XXXX`）。Windows 取 SMBIOS UUID（`Win32_ComputerSystemProduct.UUID`）与系统盘卷序列号（`Win32_LogicalDisk` C: 的 `VolumeSerialNumber`），拼接后做 SHA-256 取前 8 字节；Linux 取 `/sys/class/dmi/id/product_uuid` + `/etc/machine-id`，macOS 取 `IOPlatformUUID`。结果缓存到 `app 配置目录/device_id`，只有哈希值，不含硬件标识明文，机器码仅作设备身份而非密钥。
+2. 管理员在服务端按机器码登记，下发该机专属 `deviceSecret`。
+3. 把 `deviceSecret` 写入 `config.json` 的 `uploadDeviceSecret` 并重启应用生效；弹窗会显示「设备加签已启用」或「已写入 · 重启后启用」。
+
+启用后每次 POST 携带 `X-Device-Id`（机器码）、`X-Timestamp`（unix 毫秒）、`X-Nonce`（单请求唯一串）、`X-Signature`（64 位小写十六进制）。签名对象为实际发送的 body 字节，规范串按 `\n` 分隔：
+
+```text
+POST
+<path+query>
+<timestamp>
+<nonce>
+<Idempotency-Key>
+<sha256_hex(rawBody)>
+```
+
+签名即 `HMAC-SHA256(deviceSecret, 规范串)`。服务端按 `X-Device-Id` 取出登记的 `deviceSecret` 验签，并校验设备白名单、±5 分钟时间窗、nonce 去重（防重放）；规范串绑定 `path+query`、幂等键与 body 哈希，防篡改。401/403 判终态失败，不重试。
+
+验签示例（Python 标准库；`raw_body` 必须是请求原始字节，不能把 JSON 反序列化后再序列化）：
+
+```python
+import hashlib, hmac, time
+
+DEVICE_SECRETS = {"B7E0-F573-DAF7-A9D6": "管理员下发的 deviceSecret"}
+MAX_SKEW_MS = 5 * 60 * 1000
+seen_nonces = set()  # 生产环境用 Redis SETNX / DB 唯一索引，TTL >= 10 分钟
+
+def verify(method, path_and_query, headers, raw_body, now_ms=None):
+    secret = DEVICE_SECRETS.get(headers.get("X-Device-Id", ""))
+    ts, nonce, sig = headers.get("X-Timestamp", ""), headers.get("X-Nonce", ""), headers.get("X-Signature", "")
+    if not secret or not ts.isdigit() or not nonce or len(sig) != 64:
+        return False
+    now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+    if abs(now_ms - int(ts)) > MAX_SKEW_MS or nonce in seen_nonces:
+        return False
+    canonical = "\n".join([
+        method, path_and_query, ts, nonce,
+        headers.get("Idempotency-Key", ""),
+        hashlib.sha256(raw_body).hexdigest(),
+    ])
+    expected = hmac.new(secret.encode(), canonical.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, sig):
+        return False
+    seen_nonces.add(nonce)  # 验签通过后才登记，避免伪造请求污染去重表
+    return True
+```
+
+Node.js（Express，需先挂 `express.raw({ type: "application/json" })` 再取 `req.body`）：
+
+```js
+import crypto from "node:crypto";
+
+const DEVICE_SECRETS = new Map([["B7E0-F573-DAF7-A9D6", "管理员下发的 deviceSecret"]]);
+const MAX_SKEW_MS = 5 * 60 * 1000;
+const seenNonces = new Set(); // 生产环境用 Redis SETNX，TTL >= 10 分钟
+
+export function verify(req, rawBody) {
+  const h = req.headers;
+  const secret = DEVICE_SECRETS.get(h["x-device-id"]);
+  const ts = String(h["x-timestamp"] ?? "");
+  const nonce = String(h["x-nonce"] ?? "");
+  const sig = String(h["x-signature"] ?? "");
+  if (!secret || !/^\d+$/.test(ts) || !nonce || !/^[0-9a-f]{64}$/.test(sig)) return false;
+  if (Math.abs(Date.now() - Number(ts)) > MAX_SKEW_MS || seenNonces.has(nonce)) return false;
+  const canonical = [
+    req.method, req.originalUrl, ts, nonce, h["idempotency-key"] ?? "",
+    crypto.createHash("sha256").update(rawBody).digest("hex"),
+  ].join("\n");
+  const expected = crypto.createHmac("sha256", secret).update(canonical).digest("hex");
+  if (!crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(sig))) return false;
+  seenNonces.add(nonce);
+  return true;
+}
+```
+
+注意：`path+query` 取客户端请求的原始路径（Python 框架如 FastAPI 可用 `request.url.path + ("?" + request.url.query if request.url.query else "")`；Express 用 `req.originalUrl`），反代改写路径时需按客户端可见路径对齐；比较签名用常量时间函数，nonce 只在验签通过后写入。
+
+`uploadDeviceSecret` 留空时维持原有 `Authorization: Bearer <uploadToken>` 模式；两者可同时配置（Bearer 做静态粗筛、签名做设备绑定），完成设备登记后建议清空 `uploadToken` 以减少共享密钥泄露面。两个密钥只手改 `config.json`，绝不回前端、不进日志。
 
 ## 运行日志
 
@@ -88,7 +171,8 @@ Rust 日志统一使用 `tracing`，同时输出到控制台和文件。文件�
 | `uploadRetryBaseMs`      | `1000`   | 指数退避基数                                                                              |
 | `uploadRetryMaxMs`       | `60000`  | 退避上限                                                                                |
 | `uploadQueueCapacity`    | `256`    | 内存事件队列容量                                                                            |
-| `uploadToken`            | 空       | Bearer Token；只手改此文件，不回前端、不进日志                                                     |
+| `uploadToken`            | 空       | Bearer Token（兼容模式）；可与 `uploadDeviceSecret` 并存，完成设备登记后建议清空；只手改此文件，不回前端、不进日志 |
+| `uploadDeviceSecret`     | 空       | 服务端按机器码下发的设备签名密钥；非空启用 HMAC-SHA256 请求加签，重启生效，绝不回前端、不进日志 |
 | `uploadedMessage`        | `已上传`  | 幂等命中时的播报文案（≤50 字）                                                                  |
 | `uploadFailedMessage`    | `上传失败` | 上传终态失败（4xx、直投失败）时的播报文案（≤50 字）                                                  |
 | `uploadDeadMessage`      | `上传失败，已转死信` | 重试耗尽转死信时的播报文案（≤50 字）                                                          |
@@ -98,7 +182,7 @@ Rust 日志统一使用 `tracing`，同时输出到控制台和文件。文件�
 | `ttsSid`                 | `0`      | sherpa-onnx 说话人 ID                                                                      |
 | `ttsSpeed`               | `1.0`    | 语速，收敛到 `[0.5, 2.0]`                                                                   |
 
-监听参数（模型路径/置信度/IoU）与上传高级项只认这个文件，前端不展示、不传参，改完重启生效；`uploadUrl` 例外，保存即热更新。非法数值会在启动时回退默认值并回写。
+监听参数（模型路径/置信度/IoU）与上传高级项只认这个文件，前端不展示、不传参，改完重启生效；`uploadUrl` 例外，保存即热更新。非法数值会在启动时回退默认值并回写。机器码另缓存于同目录的 `device_id`，删除后按硬件重新派生，结果不变。
 
 ## 环境要求
 

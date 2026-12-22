@@ -48,7 +48,15 @@ pub fn run() {
                 .app_config_dir()
                 .unwrap_or_else(|_| std::path::PathBuf::from("."))
                 .join("uploads.sqlite3");
-            app.manage(ManagedUpload::start(db_path, &config));
+            // 机器码仅作设备身份，密钥由管理员在服务端登记后手改 config.json。
+            let device_id = match data::device_id::device_code(&app.handle()) {
+                Ok(code) => code,
+                Err(error) => {
+                    tracing::warn!("机器码不可用（设备加签已禁用）：{error}");
+                    String::new()
+                }
+            };
+            app.manage(ManagedUpload::start(db_path, &config, device_id));
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -79,6 +87,7 @@ pub fn run() {
             commands::monitor::stop_monitoring,
             commands::logs::get_logs,
             commands::upload::save_upload_url,
+            commands::upload::get_device_auth_info,
             commands::upload::replay_dead_uploads,
         ])
         .run(tauri::generate_context!())

@@ -2,6 +2,7 @@
 
 use super::run_blocking;
 use crate::data::config::AppConfig;
+use crate::data::device_id::device_code;
 use crate::services::upload_worker::ManagedUpload;
 use tauri::{AppHandle, State};
 
@@ -28,6 +29,36 @@ pub async fn save_upload_url(
         Ok(config.redacted())
     })
     .await
+}
+
+/// 设备鉴权信息：只回机器码与启用状态，deviceSecret 绝不离开后端进程。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceAuthInfo {
+    pub device_code: String,
+    pub code_error: Option<String>,
+    /// 运行中的上传线程是否已启用设备加签（改 config.json 后需重启生效）。
+    pub signing_active: bool,
+    /// config.json 是否已配置设备密钥（可能尚未重启生效）。
+    pub signing_configured: bool,
+}
+
+#[tauri::command]
+pub fn get_device_auth_info(
+    app: AppHandle,
+    upload: State<'_, ManagedUpload>,
+) -> DeviceAuthInfo {
+    let (device_code, code_error) = match device_code(&app) {
+        Ok(code) => (code, None),
+        Err(error) => (String::new(), Some(error)),
+    };
+    let configured = !AppConfig::load(&app).upload_device_secret.is_empty();
+    DeviceAuthInfo {
+        signing_active: upload.signing_enabled(),
+        signing_configured: configured && !device_code.is_empty(),
+        device_code,
+        code_error,
+    }
 }
 
 /// 手动重放死信：命令线程不直连 DB，控制消息发给 worker 串行执行。

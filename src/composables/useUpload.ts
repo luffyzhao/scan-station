@@ -1,6 +1,6 @@
 import { computed, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import type { AppConfig } from "../types";
+import type { AppConfig, DeviceAuthInfo } from "../types";
 import { errorText, type WorkbenchContext } from "./useCamera";
 
 /** 全局上传链路：保存值与弹窗草稿分离，未保存输入不会显示为已配置。 */
@@ -44,6 +44,44 @@ export function useUpload(workbench: WorkbenchContext, initialUrl: string) {
     }
   }
 
+  const deviceAuth = ref<DeviceAuthInfo | null>(null);
+  const authError = ref("");
+  const copied = ref(false);
+  let copiedTimer: ReturnType<typeof setTimeout> | undefined;
+
+  async function loadDeviceAuth() {
+    try {
+      deviceAuth.value = await invoke<DeviceAuthInfo>("get_device_auth_info");
+      authError.value = "";
+    } catch (error) {
+      if (!disposed.value) authError.value = `读取机器码失败：${errorText(error)}`;
+    }
+  }
+
+  async function copyDeviceCode() {
+    const code = deviceAuth.value?.deviceCode;
+    if (!code) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(code);
+      } else {
+        const area = document.createElement("textarea");
+        area.value = code;
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        document.body.appendChild(area);
+        area.select();
+        document.execCommand("copy");
+        area.remove();
+      }
+      copied.value = true;
+      clearTimeout(copiedTimer);
+      copiedTimer = setTimeout(() => { copied.value = false; }, 1600);
+    } catch (error) {
+      if (!disposed.value) authError.value = `复制机器码失败：${errorText(error)}`;
+    }
+  }
+
   const dismissedSignature = ref("");
   const tipSignature = computed(
     () => `${upload.value.tipStatus ?? ""}|${upload.value.tips.join("\n")}`,
@@ -67,6 +105,11 @@ export function useUpload(workbench: WorkbenchContext, initialUrl: string) {
     configured,
     resetDraft,
     saveUploadUrl,
+    deviceAuth,
+    authError,
+    copied,
+    loadDeviceAuth,
+    copyDeviceCode,
     tips,
     tipStatus,
     tipsVisible,

@@ -60,6 +60,10 @@ pub struct AppConfig {
     /// Bearer Token：只手改 config.json，绝不回前端、不进日志。
     #[serde(default)]
     pub upload_token: String,
+    /// 设备签名密钥：管理员在服务端按机器码登记后下发，只手改 config.json，绝不回前端、不进日志。
+    /// 非空时上传 POST 携带机器码与 HMAC-SHA256 签名；空则维持原有 Bearer Token 模式。
+    #[serde(default)]
+    pub upload_device_secret: String,
     /// L2 幂等命中时的播报文案（≤50 字）。
     #[serde(default = "default_uploaded_message")]
     pub uploaded_message: String,
@@ -169,6 +173,7 @@ impl Default for AppConfig {
             upload_retry_max_ms: default_upload_retry_max_ms(),
             upload_queue_capacity: default_upload_queue_capacity(),
             upload_token: String::new(),
+            upload_device_secret: String::new(),
             uploaded_message: default_uploaded_message(),
             upload_failed_message: default_upload_failed_message(),
             upload_dead_message: default_upload_dead_message(),
@@ -313,9 +318,10 @@ impl AppConfig {
         changed
     }
 
-    /// 回前端前脱敏：Token 绝不离开后端进程。
+    /// 回前端前脱敏：Token 与设备签名密钥绝不离开后端进程。
     pub fn redacted(mut self) -> Self {
         self.upload_token.clear();
+        self.upload_device_secret.clear();
         self
     }
 }

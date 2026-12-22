@@ -31,6 +31,10 @@ crossbeam-channel = "0.5"
 rusqlite = { version = "0.32", features = ["bundled"] }
 ureq = { version = "2", features = ["json"] }
 base64 = "0.22"
+# 设备加签：HMAC-SHA256 请求签名与机器码派生（均已由依赖树引入，无新增外部包）。
+hmac = "0.13"
+sha2 = "0.11"
+hex = "0.4"
 thiserror = "2"
 ffmpeg-next = { version = "9.1.0", default-features = false, features = ["codec", "format", "software-scaling"] }
 # cuda：注册 CUDA ExecutionProvider，有 NVIDIA GPU 时走 GPU 推理。

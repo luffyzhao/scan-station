@@ -124,6 +124,13 @@ export interface InitProgress {
   detail: string;
 }
 
+export interface DeviceAuthInfo {
+  deviceCode: string;
+  codeError?: string | null;
+  signingActive: boolean;
+  signingConfigured: boolean;
+}
+
 export interface AppConfig {
   modelPath: string;
   confidence: number;

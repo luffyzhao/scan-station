@@ -42,7 +42,7 @@ pub struct InitialSnapshot {
 #[tauri::command]
 pub fn get_initial_snapshot(init: State<'_, ManagedInit>) -> Result<InitialSnapshot, String> {
     Ok(InitialSnapshot {
-        // 脱敏：uploadToken 绝不离开后端进程。
+        // 脱敏：uploadToken 与 uploadDeviceSecret 绝不离开后端进程。
         config: init.config().unwrap_or_default().redacted(),
         cameras: init.cameras(),
     })

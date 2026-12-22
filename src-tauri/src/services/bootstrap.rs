@@ -184,7 +184,7 @@ pub fn run(
     state.store(config.clone(), cameras.clone())?;
     state.mark_initialized();
     Ok(InitReport {
-        // 脱敏：uploadToken 绝不离开后端进程（state 缓存保留完整配置供内部使用）。
+        // 脱敏：uploadToken 与 uploadDeviceSecret 绝不离开后端进程（state 缓存保留完整配置供内部使用）。
         config: config.redacted(),
         warnings,
         cameras,

@@ -7,12 +7,15 @@ const props = defineProps<{ open: boolean; upload: UploadContext }>();
 const emit = defineEmits<{ close: [] }>();
 const root = ref<HTMLElement | null>(null);
 useDialogFocus(() => props.open, root, () => emit("close"));
-const { uploadUrl, saving, savedAt, saveError, dirty, configured, tips, tipStatus, tipsVisible } = props.upload;
+const { uploadUrl, saving, savedAt, saveError, dirty, configured, deviceAuth, authError, copied, tips, tipStatus, tipsVisible } = props.upload;
 const snapshot = props.upload.upload;
 watch(
   () => props.open,
   (open) => {
-    if (open) props.upload.resetDraft();
+    if (open) {
+      props.upload.resetDraft();
+      void props.upload.loadDeviceAuth();
+    }
   },
 );
 </script>
@@ -52,7 +55,20 @@ watch(
           <ul><li v-for="(tip, index) in tips" :key="index">{{ tip }}</li></ul>
           <button class="mupl-tips-close" type="button" aria-label="关闭提示" @click="upload.dismissTips">×</button>
         </div>
-        <p class="mupl-note">Token、超时与退避等高级项只认 config.json，不在界面展示。</p>
+        <div class="ui-field mupl-device">
+          <label for="mupl-device">本机机器码</label>
+          <div class="mupl-url-row">
+            <input id="mupl-device" :value="deviceAuth?.deviceCode ?? ''" readonly placeholder="读取中…" spellcheck="false" autocomplete="off">
+            <button class="ui-button ui-button-ghost" type="button" :disabled="!deviceAuth?.deviceCode" @click="upload.copyDeviceCode">{{ copied ? "已复制" : "复制" }}</button>
+          </div>
+          <p class="ui-field-help" :class="{ 'is-warning': authError || deviceAuth?.codeError }">
+            <template v-if="authError || deviceAuth?.codeError">{{ authError || deviceAuth?.codeError }}</template>
+            <template v-else-if="deviceAuth?.signingActive">设备加签已启用 · 每次上传均携带机器码与 HMAC-SHA256 签名</template>
+            <template v-else-if="deviceAuth?.signingConfigured">已写入 deviceSecret · 重启后启用设备加签</template>
+            <template v-else>交管理员在服务端登记机器码，取得 deviceSecret 后写入 config.json 的 uploadDeviceSecret 并重启</template>
+          </p>
+        </div>
+        <p class="mupl-note">deviceSecret、Token、超时与退避等高级项只认 config.json，不在界面展示、不回前端。</p>
       </div>
     </div>
   </div>
@@ -63,6 +79,9 @@ watch(
 .mupl-url-row input { flex: 1; min-width: 0; }
 .mupl-url-row .ui-button { flex-shrink: 0; min-height: var(--input-h); }
 .mupl-stats { margin-block: var(--space-2); padding-top: var(--space-2); border-top: var(--border-w) solid var(--color-line); }
+.mupl-device { margin-top: var(--space-2); padding-top: var(--space-2); border-top: var(--border-w) solid var(--color-line); }
+.mupl-device input { font-family: var(--font-mono); letter-spacing: 0.04em; }
+.mupl-device .ui-field-help { white-space: normal; line-height: 1.5; }
 .mupl-error { margin-top: var(--space-2); padding-top: var(--space-2); border-top: 1px solid var(--color-line); color: var(--color-accent-ink); font-size: var(--text-xs); overflow-wrap: anywhere; }
 .mupl-tips { display: flex; align-items: flex-start; gap: var(--space-2); margin-top: var(--space-2); padding: var(--space-2); border: 1px solid var(--color-line); font-size: var(--text-xs); }
 .mupl-tips > i { flex-shrink: 0; width: 8px; height: 8px; margin-top: 4px; background: var(--color-primary); }

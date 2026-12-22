@@ -14,6 +14,10 @@ use crate::data::upload::{
     sanitize_header_value, truncate_bytes,
 };
 use crate::data::upload_db::{HistoryRecord, QueueJob, UploadDb};
+use crate::data::upload_sign::{
+    HEADER_DEVICE_ID, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP, next_nonce, sign_request,
+    url_path_and_query,
+};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -35,13 +39,17 @@ struct WorkerConfig {
     retry_max_ms: u64,
     db_fail_open: bool,
     token: String,
+    /// 本机机器码（设备身份），启动时固化；绝不回前端、不进日志。
+    device_id: String,
+    /// 服务端按机器码下发的设备签名密钥，启动时固化；绝不回前端、不进日志。
+    device_secret: String,
     uploaded_message: String,
     failed_message: String,
     dead_message: String,
 }
 
 impl WorkerConfig {
-    fn from(config: &AppConfig) -> Self {
+    fn from(config: &AppConfig, device_id: String) -> Self {
         Self {
             timeout_ms: config.upload_timeout_ms,
             max_attempts: config.upload_max_attempts,
@@ -49,6 +57,8 @@ impl WorkerConfig {
             retry_max_ms: config.upload_retry_max_ms,
             db_fail_open: config.upload_db_fail_open,
             token: sanitize_header_value(&config.upload_token),
+            device_id,
+            device_secret: config.upload_device_secret.clone(),
             uploaded_message: config.uploaded_message.clone(),
             failed_message: config.upload_failed_message.clone(),
             dead_message: config.upload_dead_message.clone(),
@@ -67,21 +77,25 @@ struct UploadShared {
     url: Arc<RwLock<String>>,
     stats: Arc<UploadStats>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    /// 启动时是否已固化设备密钥与机器码（供界面展示，绝不返回密钥本身）。
+    signing_active: bool,
 }
 
 impl ManagedUpload {
     /// 永远成功：线程实在起不来就降级为空壳（事件丢弃计数、重放报错），
     /// 上传是附加链路，绝不能拖死主功能。
-    pub fn start(db_path: PathBuf, config: &AppConfig) -> Self {
+    pub fn start(db_path: PathBuf, config: &AppConfig, device_id: String) -> Self {
         let (data_tx, data_rx) = bounded(config.upload_queue_capacity.max(16));
         let (control_tx, control_rx) = bounded(8);
         let url = Arc::new(RwLock::new(config.upload_url.clone()));
         let stats = Arc::new(UploadStats::default());
         let voice = voice::start(config);
+        let worker_config = WorkerConfig::from(config, device_id);
+        let signing_active = !worker_config.device_secret.is_empty()
+            && !worker_config.device_id.is_empty();
         let worker = {
             let url = Arc::clone(&url);
             let stats = Arc::clone(&stats);
-            let worker_config = WorkerConfig::from(config);
             thread::Builder::new()
                 .name("upload-worker".into())
                 .spawn(move || {
@@ -108,7 +122,13 @@ impl ManagedUpload {
             url,
             stats,
             worker: Mutex::new(worker),
+            signing_active,
         }))
+    }
+
+    /// 运行中的上传线程是否启用了设备加签（供界面展示）。
+    pub fn signing_enabled(&self) -> bool {
+        self.0.signing_active
     }
 
     pub fn producer(&self) -> UploadProducer {
@@ -204,20 +224,54 @@ fn read_body(response: ureq::Response) -> String {
     truncate_bytes(&String::from_utf8_lossy(&bytes), RESPONSE_BODY_MAX_BYTES)
 }
 
-fn post(
-    url: &str,
-    token: &str,
-    payload: &serde_json::Value,
-    text: &str,
-    timeout_ms: u64,
-) -> PostOutcome {
+fn post(url: &str, config: &WorkerConfig, payload: &serde_json::Value, text: &str) -> PostOutcome {
+    // 序列化一次：签名对象与实际发送的字节严格一致，避免字段顺序/转义变化导致验签失败。
+    let Ok(body) = serde_json::to_vec(payload) else {
+        return PostOutcome::Terminal {
+            http_status: 400,
+            reason: "上传请求体序列化失败".into(),
+            body: String::new(),
+        };
+    };
+    let idempotency = idempotency_header(text);
     let mut request = ureq::post(url)
-        .timeout(Duration::from_millis(timeout_ms))
-        .set("Idempotency-Key", &idempotency_header(text));
-    if !token.is_empty() {
-        request = request.set("Authorization", &format!("Bearer {token}"));
+        .timeout(Duration::from_millis(config.timeout_ms))
+        .set("Idempotency-Key", &idempotency)
+        .set("Content-Type", "application/json");
+    if !config.token.is_empty() {
+        request = request.set("Authorization", &format!("Bearer {}", config.token));
     }
-    match request.send_json(payload) {
+    // 配置了设备密钥才启用加签；空密钥维持原有 Bearer Token 模式，平滑升级。
+    if !config.device_secret.is_empty() && !config.device_id.is_empty() {
+        let path = url_path_and_query(url);
+        match sign_request(
+            &config.device_secret,
+            &config.device_id,
+            "POST",
+            &path,
+            now_unix_ms(),
+            &next_nonce(),
+            &idempotency,
+            &body,
+        ) {
+            Ok(signature) => {
+                request = request
+                    .set(HEADER_DEVICE_ID, &signature.device_id)
+                    .set(HEADER_TIMESTAMP, &signature.timestamp)
+                    .set(HEADER_NONCE, &signature.nonce)
+                    .set(HEADER_SIGNATURE, &signature.signature);
+            }
+            Err(error) => {
+                tracing::error!("上传请求加签失败：{error}");
+                return PostOutcome::Terminal {
+                    http_status: 401,
+                    reason: format!("请求加签失败：{error}"),
+                    body: String::new(),
+                };
+            }
+        }
+    }
+    match request.send_bytes(&body) {
         Ok(response) => PostOutcome::Success {
             http_status: response.status(),
             body: read_body(response),
@@ -334,13 +388,7 @@ fn post_without_queue(
         return;
     }
     let payload = candidate.request_body();
-    match post(
-        url,
-        &config.token,
-        &payload,
-        &candidate.text,
-        config.timeout_ms,
-    ) {
+    match post(url, config, &payload, &candidate.text) {
         PostOutcome::Success { body, .. } => {
             stats.uploaded.fetch_add(1, Ordering::Relaxed);
             stats.last_upload_at.store(now_unix_ms(), Ordering::Relaxed);
@@ -485,7 +533,7 @@ fn process_job(
         }
     };
 
-    match post(url, &config.token, &payload, text, config.timeout_ms) {
+    match post(url, config, &payload, text) {
         // 成功边界：HTTP 2xx 即投递成功，业务 status=error 只影响展示与播报。
         PostOutcome::Success { http_status, body } => {
             if let Err(error) = db.append_history(&make_history(
@@ -691,7 +739,7 @@ mod tests {
     use std::net::TcpListener;
 
     /// 本地 mock HTTP server：读请求头与 body，回固定响应，最后把请求与结果汇总返回。
-    fn mock_server(status_line: &'static str, body: &'static str) -> Vec<String> {
+    fn mock_server(config: &WorkerConfig, status_line: &'static str, body: &'static str) -> Vec<String> {
         use std::sync::mpsc;
         let (tx, rx) = mpsc::channel();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -727,7 +775,7 @@ mod tests {
             tx.send(request_head).unwrap();
         });
         let payload = serde_json::json!({"eventId":"e1","text":"ABC123","format":"Code128"});
-        let outcome = post(&url, "test-token", &payload, "ABC123", 3000);
+        let outcome = post(&url, config, &payload, "ABC123");
         let mut head = rx.recv().unwrap();
         let summary = match outcome {
             PostOutcome::Success { http_status, body } => format!("success:{http_status}:{body}"),
@@ -758,14 +806,17 @@ mod tests {
         config.upload_max_attempts = max_attempts;
         config.upload_retry_base_ms = 1;
         config.upload_retry_max_ms = 1;
-        WorkerConfig::from(&config)
+        WorkerConfig::from(&config, String::new())
     }
 
     fn open_test_db() -> (PathBuf, UploadDb) {
+        static TEST_DB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEST_DB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "upload-worker-voice-{}-{}.sqlite3",
+            "upload-worker-voice-{}-{}-{}.sqlite3",
             std::process::id(),
-            now_unix_ms()
+            now_unix_ms(),
+            seq
         ));
         let db = UploadDb::open(&path).unwrap();
         (path, db)
@@ -886,7 +937,10 @@ mod tests {
 
     #[test]
     fn post_success_sends_headers_and_parses_body() {
+        let mut config = test_worker_config(3);
+        config.token = "test-token".into();
         let head = mock_server(
+            &config,
             "HTTP/1.1 200 OK",
             r#"{"message":"校验通过","status":"success","data":{"notice":["提示"]}}"#,
         );
@@ -913,11 +967,46 @@ mod tests {
 
     #[test]
     fn post_500_is_retryable_and_401_is_terminal() {
-        let head = mock_server("HTTP/1.1 500 Internal Server Error", "{}");
+        let config = test_worker_config(3);
+        let head = mock_server(&config, "HTTP/1.1 500 Internal Server Error", "{}");
         assert!(head.last().unwrap().starts_with("retry:HTTP 500"));
 
-        let head = mock_server("HTTP/1.1 401 Unauthorized", "{}");
+        let head = mock_server(&config, "HTTP/1.1 401 Unauthorized", "{}");
         assert!(head.last().unwrap().starts_with("terminal:401:"));
+    }
+
+    #[test]
+    fn post_signed_request_sends_verifiable_signature_headers() {
+        let mut config = test_worker_config(3);
+        config.device_id = "0123-4567-89AB-CDEF".into();
+        config.device_secret = "device-secret-from-admin".into();
+        let head = mock_server(&config, "HTTP/1.1 200 OK", "{}");
+        let header = |name: &str| {
+            head.iter()
+                .find(|line| line.to_ascii_lowercase().starts_with(name))
+                .and_then(|line| line.get(name.len()..))
+                .expect("签名头应存在")
+                .to_string()
+        };
+        assert_eq!(header("x-device-id: "), "0123-4567-89AB-CDEF");
+        let timestamp = header("x-timestamp: ").trim().parse::<i64>().unwrap();
+        let nonce = header("x-nonce: ").trim().to_string();
+        let signature = header("x-signature: ").trim().to_string();
+        // head 末尾追加了 outcome 摘要，body 是倒数第二条。
+        let body = head[head.len() - 2].as_bytes();
+        let expected = sign_request(
+            &config.device_secret,
+            &config.device_id,
+            "POST",
+            "/upload",
+            timestamp,
+            &nonce,
+            &idempotency_header("ABC123"),
+            body,
+        )
+        .unwrap();
+        assert_eq!(signature, expected.signature);
+        assert!(head.last().unwrap().starts_with("success:200:"));
     }
 
     #[test]
@@ -934,7 +1023,12 @@ mod tests {
                 )
                 .unwrap();
         });
-        let outcome = post(&url, "", &serde_json::json!({"text":"x"}), "x", 3000);
+        let outcome = post(
+            &url,
+            &test_worker_config(3),
+            &serde_json::json!({"text":"x"}),
+            "x",
+        );
         match outcome {
             PostOutcome::Retryable { retry_after_ms, .. } => {
                 assert_eq!(retry_after_ms, Some(7000));
@@ -946,12 +1040,13 @@ mod tests {
     #[test]
     fn connection_refused_is_retryable() {
         // 挑一个几乎不可能被占用的端口。
+        let mut config = test_worker_config(3);
+        config.timeout_ms = 1000;
         let outcome = post(
             "http://127.0.0.1:59998/",
-            "",
+            &config,
             &serde_json::json!({"text":"x"}),
             "x",
-            1000,
         );
         assert!(matches!(outcome, PostOutcome::Retryable { .. }));
     }

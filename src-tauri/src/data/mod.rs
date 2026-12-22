@@ -4,6 +4,7 @@
 pub mod camera_device;
 pub mod camera_types;
 pub mod config;
+pub mod device_id;
 pub mod encoder;
 pub mod frame;
 pub mod inference_device;
@@ -13,3 +14,4 @@ pub mod rtsp;
 pub mod state;
 pub mod upload;
 pub mod upload_db;
+pub mod upload_sign;

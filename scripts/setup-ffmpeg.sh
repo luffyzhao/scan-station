@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # Ubuntu/Debian FFmpeg 8.x 构建依赖（对应 Windows 的 setup-ffmpeg.ps1）。
 # 项目绑定 ffmpeg-next 9.1（avcodec-62 = FFmpeg 8.x），Ubuntu 24.04 自带的 6.1 不兼容，
 # 因此统一下载 BtbN 的 linux64-gpl-shared 预编译包到 .vendor/ffmpeg，不污染系统。

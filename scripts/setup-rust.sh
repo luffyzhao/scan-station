@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # Ubuntu/Debian Rust 构建环境准备（对应 Windows 的 setup-rust.ps1）。
 # 只装系统级依赖；rustup / cargo 通过官方脚本安装到当前用户，不需要 sudo 跑 cargo。
 set -euo pipefail

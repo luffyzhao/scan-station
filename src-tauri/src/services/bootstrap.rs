@@ -8,8 +8,7 @@ use crate::data::monitor_types::{MonitorRequest, resolve_model_path};
 use crate::data::state::ManagedInit;
 use serde::Serialize;
 use std::fs;
-use std::path::PathBuf;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 
 /// 初始化阶段展示给用户的步骤状态。
 #[derive(Debug, Clone, Serialize)]
@@ -74,11 +73,7 @@ fn ffmpeg_runtime_ready() -> bool {
 }
 
 fn check_recording_dir(app: &AppHandle) -> Result<(), String> {
-    let video_dir = app
-        .path()
-        .video_dir()
-        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let output_dir = video_dir.join("LuffyWorkstation").join("recordings");
+    let output_dir = crate::data::paths::recording_output_dir(app);
     fs::create_dir_all(&output_dir).map_err(|error| format!("创建录像目录失败：{error}"))?;
     let probe = output_dir.join(".write-test");
     fs::write(&probe, b"ok").map_err(|error| format!("录像目录不可写：{error}"))?;

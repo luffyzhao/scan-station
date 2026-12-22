@@ -24,11 +24,7 @@ pub fn run() {
             let log_directory = logs.directory().to_path_buf();
             app.manage(logs);
             tracing::info!(path = %log_directory.display(), "日志系统已启动");
-            let video_dir = app
-                .path()
-                .video_dir()
-                .or_else(|_| std::env::current_dir())?;
-            let output_dir = video_dir.join("LuffyWorkstation").join("recordings");
+            let output_dir = data::paths::recording_output_dir(&app.handle());
             // 预览宽度在 config.json 里编辑（0 = 原图直出），启动时读一次，改后重启生效。
             let mut config = AppConfig::load(&app.handle());
             config.normalize();

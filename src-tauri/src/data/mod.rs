@@ -10,6 +10,7 @@ pub mod frame;
 pub mod inference_device;
 pub mod model_pool;
 pub mod monitor_types;
+pub mod paths;
 pub mod rtsp;
 pub mod state;
 pub mod upload;

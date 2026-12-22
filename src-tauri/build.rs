@@ -25,6 +25,9 @@ fn linux_ffmpeg_rpath() {
     let Ok(absolute) = std::fs::canonicalize(&lib_dir) else {
         return;
     };
+    // 默认生成 DT_RUNPATH，只对直接依赖生效；libavcodec 再依赖 libswresample
+    // 时就找不到。--disable-new-dtags 改成 DT_RPATH，沿依赖链向下传递。
+    println!("cargo:rustc-link-arg=-Wl,--disable-new-dtags");
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", absolute.display());
 }
 

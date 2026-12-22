@@ -5,6 +5,8 @@
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
+// 仅 Windows/macOS 分支通过外部命令取硬件指纹，Linux 直接读 /sys 与 /etc。
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::process::Command;
 use tauri::{AppHandle, Manager};
 

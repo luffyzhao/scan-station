@@ -533,6 +533,25 @@ fn process_job(
         }
     };
 
+    // 队列任务（含死信重放）同样过持久幂等：入队之后同文本可能已成功上传
+    // （重放死信时尤其常见），此时直接跳过，不重复 POST。
+    match db.has_success(text) {
+        Ok(true) => {
+            if let Err(error) = db.append_history(&make_history("skipped", None, None, None)) {
+                note_db_failure(stats, &error);
+            }
+            if let Err(error) = db.delete_job(job.seq) {
+                note_db_failure(stats, &error);
+            }
+            stats.skipped.fetch_add(1, Ordering::Relaxed);
+            voice.speak(&config.uploaded_message);
+            refresh_counts(Some(db), stats);
+            return;
+        }
+        Ok(false) => {}
+        Err(error) => note_db_failure(stats, &error),
+    }
+
     match post(url, config, &payload, text) {
         // 成功边界：HTTP 2xx 即投递成功，业务 status=error 只影响展示与播报。
         PostOutcome::Success { http_status, body } => {
@@ -933,6 +952,44 @@ mod tests {
         assert!(!drop_if_consecutive_duplicate(&mut last, "A", &stats));
         assert_eq!(last.as_deref(), Some("A"));
         assert_eq!(stats.dropped.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn job_with_prior_success_is_skipped_not_posted() {
+        let (path, db) = open_test_db();
+        let job = claimed_job(&db, "e-skip");
+        // 同文本已有成功记录：死信重放时该文本后来已被扫过并上传成功的场景。
+        db.append_history(&HistoryRecord {
+            idempotency_key: "ABC123",
+            event_id: "e-prior",
+            text: "ABC123",
+            format: "Code128",
+            status: "success",
+            http_status: Some(200),
+            response_json: None,
+            attempts: 1,
+            last_error: None,
+            created_at: now_unix_ms(),
+        })
+        .unwrap();
+        let (voice, rx) = VoiceSink::for_test();
+        let stats = UploadStats::default();
+        // 故意给一个不可达的地址：真发 POST 必然失败，用来证明根本没发。
+        process_job(
+            job,
+            &db,
+            "http://127.0.0.1:59998/upload",
+            &test_worker_config(3),
+            &stats,
+            &voice,
+        );
+        assert_eq!(next_speech(&rx).as_deref(), Some("已上传"));
+        assert_eq!(stats.skipped.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.uploaded.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.failed.load(Ordering::Relaxed), 0);
+        assert_eq!(db.counts().unwrap(), (0, 0));
+        drop(db);
+        remove_test_db(&path);
     }
 
     #[test]

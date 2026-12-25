@@ -112,11 +112,11 @@ const fn default_tts_speed() -> f32 {
 }
 
 const fn default_upload_timeout_ms() -> u64 {
-    5000
+    3000
 }
 
 const fn default_upload_max_attempts() -> u32 {
-    3
+    1
 }
 
 const fn default_upload_retry_base_ms() -> u64 {

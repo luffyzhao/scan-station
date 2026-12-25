@@ -1,6 +1,6 @@
 # Luffy Workstation
 
-Vue 3 + TypeScript + Tauri 2 多摄像头桌面应用。固定通道 `a` 负责实时预览、一维码监听与上传；录制源可动态添加/移除，每路都有独立的本机设备或 RTSP 配置、MJPEG 预览与 H.264/fMP4 分段录制。状态采用 `channels[]` 列表和稳定 `channelId`/`role`，录制源 ID 列表持久化在 `recorderIds`。独立 YOLO 线程定位条码，zedbar 只解一维码；Track 管存在与位置，解码只更新内容与 ROI。
+Vue 3 + TypeScript + Tauri 2 多摄像头桌面应用。固定通道 `a` 负责实时预览、一维码监听与上传；录制源可动态添加/移除，每路都有独立的本机设备或网络流（RTSP/RTMP/HLS/HTTP-FLV）配置、MJPEG 预览与 H.264/fMP4 分段录制。状态采用 `channels[]` 列表和稳定 `channelId`/`role`，录制源 ID 列表持久化在 `recorderIds`。独立 YOLO 线程定位条码，zedbar 只解一维码；Track 管存在与位置，解码只更新内容与 ROI。
 
 ## 界面截图
 
@@ -10,23 +10,23 @@ Vue 3 + TypeScript + Tauri 2 多摄像头桌面应用。固定通道 `a` 负责�
 
 | 监听信号源 | 上传设置 |
 | --- | --- |
-| ![监听信号源：A 的本机设备或 RTSP、采集格式与手动参数](./static/screenshots/modal-source.png) | ![上传设置：地址热更新与已上报、失败、跳过、积压、死信统计](./static/screenshots/modal-upload.png) |
+| ![监听信号源：A 的本机设备或网络流、采集格式与手动参数](./static/screenshots/modal-source.png) | ![上传设置：地址热更新与已上报、失败、跳过、积压、死信统计](./static/screenshots/modal-upload.png) |
 
 ## 摄像头链路
 
 ![摄像头采集与分发链路](./static/camera-pipeline.svg)
 
-每条通道的采集回调只做 `try_send`，不解码：回调跑在设备采集线程上，NV12/YUYV → RGB24 是毫秒级 CPU 活，放进去会拖慢取帧并导致设备侧丢帧。各通道 worker 独立把 RGB 解码收敛在一处，复用缓冲互不共享；RTSP 帧已在对应读取线程解好，worker 直接透传。
+每条通道的采集回调只做 `try_send`，不解码：回调跑在设备采集线程上，NV12/YUYV → RGB24 是毫秒级 CPU 活，放进去会拖慢取帧并导致设备侧丢帧。各通道 worker 独立把 RGB 解码收敛在一处，复用缓冲互不共享；网络流帧已在对应读取线程解好，worker 直接透传。
 
 每路预览约 5 fps 发布到该 `channelId` 的独立帧槽（本地 `127.0.0.1` 随机端口，`/preview/{channelId}.mjpeg`），前端 `<img>` 直连；缩放与 JPEG 编码在每个客户端自己的推送线程里完成，无人连接时不编码。`camera-preview` 事件携带 `channelId`、尺寸和时间戳。只有 recorder 通道创建常驻 `video-encoder`；只有 monitor 通道向容量为 1 的 YOLO 队列提交采样。检测框由 A 的 `camera-detections` 事件交给前端 SVG 叠加，预览流本身始终是纯画面，MP4 也不写入检测框。
 
-RTSP 地址固定用 `rtsp_transport=tcp` 打开，读取线程带 interrupt callback 可立即打断，断线按 1→8 秒退避重连。分辨率取自码流，界面上的"录制帧率基准"只决定编码器的帧率参数，录像时间戳使用实际采集时刻。
+网络流支持 RTSP(S)、RTMP 全家与 HTTP(S)（涵盖 HLS 与 HTTP-FLV），按协议自动选择 avformat 选项；RTSP 传输可选 TCP（默认，兼容性最好）/UDP/UDP 组播，`rtsps://` 强制 TCP。解码优先尝试硬解（cuvid → qsv → amf），候选打不开或运行出错都自动回退软解。读取线程带 interrupt callback 可立即打断，断线按 1→8 秒退避重连。地址中的密码与查询串取值（token 等）在日志和界面状态里都会脱敏。分辨率取自码流，界面上的"录制帧率基准"只决定编码器的帧率参数，录像时间戳使用实际采集时刻。
 
 后端位于 `src-tauri/src`：
 
 - `commands/`：Tauri command 薄适配层。
 - `services/`：业务编排——`camera_manager`（通道注册与独立操作锁）、`camera_session`（单通道状态机）、`preview_stream`（按 channelId 分路 MJPEG）、`recorder`、`bootstrap`（启动自检）、`monitor_worker` / `inference` / `roi_decoder` / `track_manager` / `yolo_scheduler` 等监听子系统。
-- `data/`：设备枚举、配置与 DTO、RTSP 读取、模型池、编码器、帧与状态访问。
+- `data/`：设备枚举、配置与 DTO、网络流读取、模型池、编码器、帧与状态访问。
 - `core/`：Track 跟踪、ROI 纠偏与旋转等纯算法。
 
 ## 条码监听
@@ -162,7 +162,8 @@ Rust 日志统一使用 `tracing`，同时输出到控制台和文件。文件�
 | `modelPath`    | `models/barcode-yolo-1280.onnx` | 模型路径；相对路径依次从项目根、`models/`、`src-tauri` 查找，找不到时交给 ultralytics-inference 按官方模型名处理 |
 | `confidence`   | —                          | 检测置信度阈值                                                                        |
 | `iou`          | —                          | NMS IoU 阈值                                                                     |
-| `rtspUrls`      | `{}`                          | 按 `channelId` 保存各通道 RTSP 地址；旧 `rtspUrl` 自动迁移到 `a` |
+| `rtspUrls`      | `{}`                          | 按 `channelId` 保存各通道网络流地址；旧 `rtspUrl` 自动迁移到 `a` |
+| `rtspTransports` | `{}`                         | 按 `channelId` 保存各通道 RTSP 传输方式（`tcp`/`udp`/`udp_multicast`），缺省 `tcp` |
 | `recorderIds` | `["b"]` | 持久化录制源 ID 列表；显式空数组表示不配置录制源 |
 | `previewWidth` | `1280`                     | MJPEG 预览宽度，`0` 为原图直出；启动时读取一次，改后重启生效                                            |
 | `uploadUrl`              | 空       | 上传地址，前端「上传地址」输入框回写；空 = 关闭上传，只接受 http/https                        |
@@ -244,9 +245,9 @@ powershell -ExecutionPolicy Bypass -File scripts/setup-ffmpeg.ps1
 pnpm tauri dev
 ```
 
-主界面用于监听通道 A 的预览、识别框和上传结果展示；「信号源」弹窗配置 A 的本机设备或 RTSP。顶栏「录制源」抽屉可动态添加、展开配置和移除录制源，每路独立开关摄像头、开始/停止录制并打开对应录像目录；顶栏状态会汇总已开启和正在录制的路数。「上传设置」与「运行日志」也从顶栏打开。
+主界面用于监听通道 A 的预览、识别框和上传结果展示；「信号源」弹窗配置 A 的本机设备或网络流。顶栏「录制源」抽屉可动态添加、展开配置和移除录制源，每路独立开关摄像头、开始/停止录制并打开对应录像目录；顶栏状态会汇总已开启和正在录制的路数。「上传设置」与「运行日志」也从顶栏打开。
 
-A 默认请求 `1280×720 @ 30 FPS`，每个录制源默认请求 `1920×1080 @ 30 FPS`，实际以摄像头返回格式为准；可直接选择设备支持的采集格式，也可手动填写参数，修改在下次开启时生效。同等条件下优先 MJPEG 再由 nokhwa 解码为 RGB24。录制源 ID 与 RTSP 地址会持久化，本机设备选择和手动采集参数不跨重启恢复。
+A 默认请求 `1280×720 @ 30 FPS`，每个录制源默认请求 `1920×1080 @ 30 FPS`，实际以摄像头返回格式为准；可直接选择设备支持的采集格式，也可手动填写参数，修改在下次开启时生效。同等条件下优先 MJPEG 再由 nokhwa 解码为 RGB24。录制源 ID、网络流地址与 RTSP 传输方式会持久化，本机设备选择和手动采集参数不跨重启恢复。
 
 录像按通道写入独立目录，避免多个 recorder 同时开始时互相覆盖；每 30 分钟生成一个 fMP4 文件：
 
@@ -282,7 +283,7 @@ pnpm tauri build
 | `initialize`             | 执行四步启动自检，返回告警与缓存快照                                   |
 | `is_initialized`         | 查询自检是否完成                                             |
 | `get_initial_snapshot`   | 取回自检阶段缓存的配置与设备列表                                     |
-| `save_rtsp_url(channelId,url)` | 回写指定通道的 RTSP 地址到 `rtspUrls` |
+| `save_rtsp_url(channelId,url,transport?)` | 回写指定通道的网络流地址到 `rtspUrls`，`transport` 存在时同步写入 `rtspTransports` |
 | `finish_initialization`  | 解除初始化门闩（单窗口架构；失败后"跳过检查"也走这里）                    |
 | `restart_app`            | 重启应用                                                 |
 | `list_cameras`           | 枚举设备和支持的格式                                           |
@@ -327,7 +328,7 @@ systemctl --user enable --now luffy-workstation.service
 
 ## 当前限制
 
-- 录制源仅保存 ID 列表与 RTSP 地址；本机设备编号和采集参数仍在当前会话草稿中。仅录制视频，不包含音频。
+- 录制源仅保存 ID 列表、网络流地址与 RTSP 传输方式；本机设备编号和采集参数仍在当前会话草稿中。仅录制视频，不包含音频。
 - 条码监听只解一维码，不识别二维码。
 - 动态链接 FFmpeg（GPL 构建），DLL 随 MSI 安装，分发时需附带对应许可证文件。
 - 从设备真实格式中选择最接近请求的配置，同等条件下优先 MJPEG，再由 nokhwa 解码为 RGB24。

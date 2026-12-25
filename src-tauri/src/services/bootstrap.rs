@@ -5,6 +5,7 @@ use crate::data::encoder::warm_encoder_cache;
 use crate::data::inference_device::{InferenceDevice, cpu_threads};
 use crate::data::model_pool::ManagedModelPool;
 use crate::data::monitor_types::{MonitorRequest, resolve_model_path};
+use crate::data::rtsp::hw_support;
 use crate::data::state::ManagedInit;
 use serde::Serialize;
 use std::fs;
@@ -37,7 +38,7 @@ fn emit(app: &AppHandle, step: u8, label: &str, status: &str, detail: impl Into<
         "init-progress",
         InitProgress {
             step,
-            total: 4,
+            total: 5,
             label: label.into(),
             status: status.into(),
             detail: detail.into(),
@@ -139,8 +140,15 @@ pub fn run(
         emit(app, 2, "资源预热", "warn", "条码模型未找到，跳过预热");
     }
 
-    // 3. 配置恢复：读取 config.json，校正非法值后回写。
-    emit(app, 3, "配置恢复", "running", "读取用户配置");
+    // 3. 解码能力探测：GPU 厂商只跟硬件和驱动有关，进程内探测一次并缓存。
+    // 网络流据此决定硬解/软解——探测通过的厂商优先硬解，全无时直接软解，
+    // 把数秒级的驱动初始化成本从首帧窗口挪到启动进度里。
+    emit(app, 3, "解码能力探测", "running", "检测 GPU 硬件解码能力");
+    let detail = hw_support().summary();
+    emit(app, 3, "解码能力探测", "done", detail);
+
+    // 4. 配置恢复：读取 config.json，校正非法值后回写。
+    emit(app, 4, "配置恢复", "running", "读取用户配置");
     let normalized = config.normalize();
     if normalized {
         warnings.push("配置中有非法数值，已恢复为默认值".into());
@@ -150,14 +158,14 @@ pub fn run(
     }
     emit(
         app,
-        3,
+        4,
         "配置恢复",
         if normalized { "warn" } else { "done" },
         "配置已载入",
     );
 
-    // 4. 摄像头枚举：失败或无设备只告警，不阻塞启动（仍可用 RTSP）。
-    emit(app, 4, "设备枚举", "running", "枚举本机摄像头");
+    // 5. 摄像头枚举：失败或无设备只告警，不阻塞启动（仍可用 RTSP）。
+    emit(app, 5, "设备枚举", "running", "枚举本机摄像头");
     let cameras = match list_cameras() {
         Ok(list) => list,
         Err(error) => {
@@ -170,7 +178,7 @@ pub fn run(
     }
     emit(
         app,
-        4,
+        5,
         "设备枚举",
         if cameras.is_empty() { "warn" } else { "done" },
         format!("检测到 {} 个摄像头", cameras.len()),

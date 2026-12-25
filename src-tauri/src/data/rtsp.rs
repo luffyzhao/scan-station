@@ -1,6 +1,7 @@
 //! 网络流信号源：用 ffmpeg-next 拉流、解码并转成 RGB24，直接输出到采集管线。
 //! 支持 RTSP(S)、RTMP 全家与 HTTP(S)（涵盖 HLS 与 HTTP-FLV）；RTSP 可选 TCP/UDP/UDP 组播传输。
-//! 解码优先尝试硬件解码（cuvid → qsv → amf），候选打不开或运行出错都自动回退软件解码。
+//! 解码优先尝试硬件解码（cuvid → qsv → amf）：GPU 厂商能力进程内探测一次，
+//! 运行时证实不可用的解码器进进程级黑名单；候选打不开、运行出错或疑似卡死都自动回退软件解码。
 //!
 //! 与本机设备源的区别：解码发生在读取线程里，worker 拿到的是已经就绪的 RGB24，
 //! 因此 `run_worker` 的预览、监听、录制三条下游路径不需要区分信号源。
@@ -11,8 +12,9 @@ use crossbeam_channel::{Sender, bounded};
 use ffmpeg::software::scaling::{context::Context as ScalingContext, flag::Flags as ScalingFlags};
 use ffmpeg::{Dictionary, Error, codec, format, frame, media};
 use ffmpeg_next as ffmpeg;
-use std::sync::Arc;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -28,10 +30,23 @@ const MAX_DELAY_US: &str = "500000";
 const BUFFER_SIZE: &str = "1048576";
 /// 退避等待时的检查粒度，保证关闭能在 100ms 内响应。
 const SLEEP_SLICE: Duration = Duration::from_millis(100);
+/// 解码 Stall 判定：视频包持续到达却始终解不出帧，典型是硬解（qsv/amf）吃不下这条流。
+/// 阈值要明显小于首帧超时，给降级软解的重连留出窗口。
+const DECODE_STALL_TIMEOUT: Duration = Duration::from_secs(8);
+/// Stall 判定的最小包数：包太少说明流本身没来货，不能算解码器卡死。
+const DECODE_STALL_MIN_PACKETS: u64 = 25;
 
 struct StreamInfo {
     width: u32,
     height: u32,
+}
+
+/// 单次连接的失败分两类。
+/// `Report` 立刻报给 open() 让界面尽早反馈；`Downgraded` 是硬解降级引发的故障，
+/// 首帧窗口内静默重连换软解——很大概率救得回来，不必先拿错误打扰调用方。
+enum StreamFailure {
+    Report(String),
+    Downgraded(String),
 }
 
 /// 网络协议族：决定 avformat 选项集与界面标签，HTTP 覆盖 HLS 与 HTTP-FLV。
@@ -214,38 +229,36 @@ fn reader_loop(
 ) {
     let mut pending_info = Some(info_tx);
     let mut delay = RECONNECT_DELAY;
-    // 硬解偏好：候选全部打不开或运行出错就置否，本会话内不再尝试。
-    let mut hw_allowed = true;
 
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
         }
 
-        match run_stream(
-            &url,
-            transport,
-            &frame_tx,
-            &dropped,
-            &stop,
-            &mut pending_info,
-            &mut hw_allowed,
-        ) {
+        match run_stream(&url, transport, &frame_tx, &dropped, &stop, &mut pending_info) {
             Ok(()) => {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
                 tracing::warn!("网络流结束，{delay:?} 后重连");
             }
-            Err(message) => {
+            Err(failure) => {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                // 首帧之前的失败要立刻反馈给 open()，否则界面会一直等到超时。
-                if let Some(tx) = pending_info.take() {
-                    let _ = tx.send(Err(message.clone()));
+                match failure {
+                    StreamFailure::Report(message) => {
+                        // 首帧之前的失败要立刻反馈给 open()，否则界面会一直等到超时。
+                        if let Some(tx) = pending_info.take() {
+                            let _ = tx.send(Err(message.clone()));
+                        }
+                        tracing::warn!("网络流中断：{message}，{delay:?} 后重连");
+                    }
+                    StreamFailure::Downgraded(message) => {
+                        // 硬解已置否，下一条连接走软解；首帧窗口内不向 open() 报错。
+                        tracing::warn!("{message}，{delay:?} 后改用软件解码重连");
+                    }
                 }
-                tracing::warn!("网络流中断：{message}，{delay:?} 后重连");
             }
         }
 
@@ -271,43 +284,132 @@ fn hw_candidates(id: codec::Id) -> &'static [&'static str] {
     }
 }
 
+/// 机器级硬解能力：GPU 厂商只跟硬件和驱动有关，整个进程探测一次，
+/// 之后所有通道、所有重连共享，不为每条连接重付 DLL 加载失败的成本。
+pub(crate) struct HwSupport {
+    cuda: bool,
+    qsv: bool,
+    amf: bool,
+}
+
+impl HwSupport {
+    /// 可供界面展示的硬解厂商摘要；全无时明确说明网络流走软解。
+    pub(crate) fn summary(&self) -> String {
+        let mut vendors = Vec::new();
+        if self.cuda {
+            vendors.push("CUDA");
+        }
+        if self.qsv {
+            vendors.push("QSV");
+        }
+        if self.amf {
+            vendors.push("AMF");
+        }
+        if vendors.is_empty() {
+            "无可用硬件解码，网络流使用软件解码".to_string()
+        } else {
+            format!("硬件解码可用：{}，网络流优先硬解", vendors.join(" / "))
+        }
+    }
+}
+
+static HW_SUPPORT: OnceLock<HwSupport> = OnceLock::new();
+
+/// 进程内只探测一次；启动阶段（bootstrap）预热后，这里只是读缓存。
+pub(crate) fn hw_support() -> &'static HwSupport {
+    HW_SUPPORT.get_or_init(|| {
+        use ffmpeg_sys_next::AVHWDeviceType as Device;
+        let support = HwSupport {
+            cuda: probe_hw_device(Device::AV_HWDEVICE_TYPE_CUDA),
+            qsv: probe_hw_device(Device::AV_HWDEVICE_TYPE_QSV),
+            amf: probe_hw_device(Device::AV_HWDEVICE_TYPE_AMF),
+        };
+        tracing::info!(
+            "硬解能力探测：CUDA={} QSV={} AMF={}",
+            support.cuda,
+            support.qsv,
+            support.amf
+        );
+        support
+    })
+}
+
+/// 建一个对应类型的硬件设备上下文，成功即说明该厂商的驱动与运行时可用。
+fn probe_hw_device(kind: ffmpeg_sys_next::AVHWDeviceType) -> bool {
+    unsafe {
+        let mut device = std::ptr::null_mut();
+        let ok = ffmpeg_sys_next::av_hwdevice_ctx_create(
+            &mut device,
+            kind,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            0,
+        ) == 0;
+        if ok {
+            ffmpeg_sys_next::av_buffer_unref(&mut device);
+        }
+        ok
+    }
+}
+
+/// 运行时被证实不可用的解码器（按名字记，名字本身已含编码格式），
+/// 进程内所有通道、所有重连共享，不为同一个卡死的解码器重付 Stall 判定时间。
+static HW_BLACKLIST: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+
+fn blacklist_hw(name: &'static str) {
+    let blacklist = HW_BLACKLIST.get_or_init(|| Mutex::new(HashSet::new()));
+    if blacklist.lock().unwrap().insert(name) {
+        tracing::warn!("硬解 {name} 进入进程级黑名单，本进程不再尝试");
+    }
+}
+
+fn hw_blacklisted(name: &str) -> bool {
+    HW_BLACKLIST
+        .get()
+        .is_some_and(|blacklist| blacklist.lock().unwrap().contains(name))
+}
+
+/// 厂商级门控：能力探测没过的解码器（如没有 N 卡时的 cuvid）直接跳过试开。
+fn vendor_supported(name: &str, support: &HwSupport) -> bool {
+    if name.ends_with("_cuvid") {
+        support.cuda
+    } else if name.ends_with("_qsv") {
+        support.qsv
+    } else if name.ends_with("_amf") {
+        support.amf
+    } else {
+        true
+    }
+}
+
 struct StreamDecoder {
     video: codec::decoder::Video,
     /// `Some` 表示当前是硬解实例；运行出错时按名字记录并降级。
     hw_name: Option<&'static str>,
 }
 
-/// 打开解码器：先按顺序尝试硬解候选，全部失败回退软解。
-/// 返回的布尔位为 true 表示硬解候选试过且全军覆没，本会话不必再试。
-fn open_decoder(
-    parameters: &codec::Parameters,
-    hw_allowed: bool,
-) -> Result<(StreamDecoder, bool), String> {
-    let candidates = hw_candidates(
-        codec::context::Context::from_parameters(parameters.clone())
-            .map_err(|error| format!("创建解码上下文失败：{error}"))?
-            .id(),
-    );
-    if hw_allowed && !candidates.is_empty() {
-        for &name in candidates {
-            match open_hw_decoder(parameters, name) {
-                Ok(video) => {
-                    tracing::info!("启用硬件解码：{name}");
-                    return Ok((
-                        StreamDecoder {
-                            video,
-                            hw_name: Some(name),
-                        },
-                        false,
-                    ));
-                }
-                Err(error) => tracing::warn!("硬解 {name} 不可用：{error}"),
+/// 打开解码器：按顺序尝试厂商探测通过、且不在进程级黑名单里的硬解候选，全部失败回退软解。
+fn open_decoder(parameters: &codec::Parameters) -> Result<StreamDecoder, String> {
+    let id = codec::context::Context::from_parameters(parameters.clone())
+        .map_err(|error| format!("创建解码上下文失败：{error}"))?
+        .id();
+    let support = hw_support();
+    for &name in hw_candidates(id)
+        .iter()
+        .filter(|name| vendor_supported(name, support) && !hw_blacklisted(name))
+    {
+        match open_hw_decoder(parameters, name) {
+            Ok(video) => {
+                tracing::info!("启用硬件解码：{name}");
+                return Ok(StreamDecoder {
+                    video,
+                    hw_name: Some(name),
+                });
             }
+            Err(error) => tracing::warn!("硬解 {name} 不可用：{error}"),
         }
-        tracing::info!("硬件解码候选全部不可用，回退软件解码");
-        return Ok((open_sw_decoder(parameters)?, true));
     }
-    Ok((open_sw_decoder(parameters)?, false))
+    open_sw_decoder(parameters)
 }
 
 fn open_sw_decoder(parameters: &codec::Parameters) -> Result<StreamDecoder, String> {
@@ -340,8 +442,23 @@ fn is_hw_frame(frame: &frame::Video) -> bool {
     unsafe { !(*frame.as_ptr()).hw_frames_ctx.is_null() }
 }
 
+/// 建连失败的界面文案：UDP/组播下服务端拒绝 SETUP 时 FFmpeg 只报
+/// InvalidData，对用户翻译成可操作的结论；原始错误另行进日志备查。
+fn connect_error_message(url: &str, transport: RtspTransport, error: Error) -> String {
+    let raw = format!("连接 {} 失败：{error}", mask_credentials(url));
+    let udp = matches!(
+        effective_transport(url, transport),
+        RtspTransport::Udp | RtspTransport::UdpMulticast
+    );
+    if udp && error == Error::InvalidData {
+        tracing::warn!("{raw}");
+        "服务端不支持UDP！".to_string()
+    } else {
+        raw
+    }
+}
+
 /// 单次连接的生命周期。返回 `Ok(())` 表示流正常结束，`Err` 表示需要重连。
-#[allow(clippy::too_many_arguments)]
 fn run_stream(
     url: &str,
     transport: RtspTransport,
@@ -349,8 +466,7 @@ fn run_stream(
     dropped: &Arc<AtomicU64>,
     stop: &Arc<AtomicBool>,
     info_tx: &mut Option<Sender<Result<StreamInfo, String>>>,
-    hw_allowed: &mut bool,
-) -> Result<(), String> {
+) -> Result<(), StreamFailure> {
     let interrupt = Arc::clone(stop);
     let mut options = Dictionary::new();
     for (key, value) in input_options(url, transport) {
@@ -362,24 +478,25 @@ fn run_stream(
         move || interrupt.load(Ordering::Relaxed),
         options,
     )
-    .map_err(|error| format!("连接 {} 失败：{error}", mask_credentials(url)))?;
+    .map_err(|error| StreamFailure::Report(connect_error_message(url, transport, error)))?;
 
     let (video_index, parameters) = {
         let stream = input
             .streams()
             .best(media::Type::Video)
-            .ok_or_else(|| "网络流里没有视频轨".to_string())?;
+            .ok_or_else(|| StreamFailure::Report("网络流里没有视频轨".to_string()))?;
         (stream.index(), stream.parameters())
     };
-    let (mut decoder, hw_broken) = open_decoder(&parameters, *hw_allowed)?;
-    if hw_broken {
-        *hw_allowed = false;
-    }
+    let mut decoder = open_decoder(&parameters).map_err(StreamFailure::Report)?;
 
     let mut decoded = frame::Video::empty();
     let mut rgb_frame = frame::Video::empty();
     let mut scaler: Option<ScalingContext> = None;
     let mut size = (0u32, 0u32);
+    // Stall 判定状态：首帧解出前，包在来、帧不出且超时就判定解码器卡死。
+    let connected_at = Instant::now();
+    let mut video_packets = 0u64;
+    let mut decoded_any = false;
 
     for (stream, packet) in input.packets() {
         if stop.load(Ordering::Relaxed) {
@@ -388,16 +505,39 @@ fn run_stream(
         if stream.index() != video_index {
             continue;
         }
+        video_packets += 1;
+
+        if !decoded_any
+            && video_packets >= DECODE_STALL_MIN_PACKETS
+            && connected_at.elapsed() >= DECODE_STALL_TIMEOUT
+        {
+            // 硬解卡死降级重连换软解；软解也卡死就如实上报，别再空等首帧超时。
+            return Err(match decoder.hw_name {
+                Some(name) => {
+                    blacklist_hw(name);
+                    StreamFailure::Downgraded(format!(
+                        "硬解 {name} 疑似卡死：{video_packets} 个视频包无一帧产出"
+                    ))
+                }
+                None => StreamFailure::Report(format!(
+                    "解码器疑似卡死：{video_packets} 个视频包无一帧产出"
+                )),
+            });
+        }
+
         if let Err(error) = decoder.video.send_packet(&packet) {
             // 硬解运行期失败：标记后走重连，下一条连接用软解。
             if let Some(name) = decoder.hw_name {
-                tracing::warn!("硬解 {name} 运行失败，重连后改用软件解码");
-                *hw_allowed = false;
+                blacklist_hw(name);
+                return Err(StreamFailure::Downgraded(format!(
+                    "硬解 {name} 运行失败：{error}"
+                )));
             }
-            return Err(format!("送入解码器失败：{error}"));
+            return Err(StreamFailure::Report(format!("送入解码器失败：{error}")));
         }
 
         while decoder.video.receive_frame(&mut decoded).is_ok() {
+            decoded_any = true;
             // 硬解帧驻留显存，先下载到系统内存再交给 swscale。
             let mut downloaded = frame::Video::empty();
             let frame_ref = if is_hw_frame(&decoded) {
@@ -410,10 +550,16 @@ fn run_stream(
                 };
                 if rc < 0 {
                     if let Some(name) = decoder.hw_name {
-                        tracing::warn!("硬解 {name} 帧下载失败，重连后改用软件解码");
-                        *hw_allowed = false;
+                        blacklist_hw(name);
+                        return Err(StreamFailure::Downgraded(format!(
+                            "硬解 {name} 帧下载失败：{}",
+                            Error::from(rc)
+                        )));
                     }
-                    return Err(format!("硬件帧下载失败：{}", Error::from(rc)));
+                    return Err(StreamFailure::Report(format!(
+                        "硬件帧下载失败：{}",
+                        Error::from(rc)
+                    )));
                 }
                 &downloaded
             } else {
@@ -424,11 +570,11 @@ fn run_stream(
                 // yuv420p 要求偶数尺寸，奇数分辨率在这里裁掉 1 像素。
                 size = (even(frame_ref.width()), even(frame_ref.height()));
                 if size.0 == 0 || size.1 == 0 {
-                    return Err(format!(
+                    return Err(StreamFailure::Report(format!(
                         "视频轨尺寸无效：{}x{}",
                         frame_ref.width(),
                         frame_ref.height()
-                    ));
+                    )));
                 }
                 scaler = Some(
                     ScalingContext::get(
@@ -440,18 +586,20 @@ fn run_stream(
                         size.1,
                         ScalingFlags::BILINEAR,
                     )
-                    .map_err(|error| format!("创建 RGB24 缩放器失败：{error}"))?,
+                    .map_err(|error| {
+                        StreamFailure::Report(format!("创建 RGB24 缩放器失败：{error}"))
+                    })?,
                 );
                 tracing::info!("网络流出流：{}x{}", size.0, size.1);
             }
             let Some(active_scaler) = scaler.as_mut() else {
-                return Err("缩放器未初始化".into());
+                return Err(StreamFailure::Report("缩放器未初始化".into()));
             };
             active_scaler
                 .run(frame_ref, &mut rgb_frame)
-                .map_err(|error| format!("转换为 RGB24 失败：{error}"))?;
+                .map_err(|error| StreamFailure::Report(format!("转换为 RGB24 失败：{error}")))?;
             let Some(data) = pack_rgb(&rgb_frame, size.0, size.1) else {
-                return Err("RGB24 帧数据长度异常".into());
+                return Err(StreamFailure::Report("RGB24 帧数据长度异常".into()));
             };
 
             if let Some(tx) = info_tx.take() {
@@ -516,6 +664,53 @@ fn sleep_unless_stopped(total: Duration, stop: &AtomicBool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udp_invalid_data_is_translated_for_ui() {
+        // UDP/组播下 SETUP 被拒：界面看到可操作结论。
+        assert_eq!(
+            connect_error_message("rtsp://h/live", RtspTransport::Udp, Error::InvalidData),
+            "服务端不支持UDP！"
+        );
+        assert_eq!(
+            connect_error_message(
+                "rtsp://h/live",
+                RtspTransport::UdpMulticast,
+                Error::InvalidData
+            ),
+            "服务端不支持UDP！"
+        );
+        // TCP 下同样的错误码保持原文（含地址脱敏）；UDP 下其他错误也不翻译。
+        assert!(connect_error_message(
+            "rtsp://admin:secret@h/live",
+            RtspTransport::Tcp,
+            Error::InvalidData
+        )
+        .starts_with("连接 rtsp://admin:***@h/live 失败："));
+        assert!(connect_error_message("rtsp://h/live", RtspTransport::Udp, Error::Exit)
+            .starts_with("连接 rtsp://h/live 失败："));
+        // rtsps 强制 TCP，不翻译。
+        assert!(connect_error_message("rtsps://h/live", RtspTransport::Udp, Error::InvalidData)
+            .starts_with("连接 rtsps://h/live 失败："));
+    }
+
+    #[test]
+    fn vendor_gate_filters_unsupported_backends() {
+        let intel_only = HwSupport {
+            cuda: false,
+            qsv: true,
+            amf: false,
+        };
+        assert!(!vendor_supported("hevc_cuvid", &intel_only));
+        assert!(vendor_supported("hevc_qsv", &intel_only));
+        assert!(!vendor_supported("hevc_amf", &intel_only));
+    }
+
+    #[test]
+    fn stall_timeout_leaves_room_for_software_retry() {
+        // Stall 判定若不比首帧超时更早触发，降级软解的重连就没有意义。
+        assert!(DECODE_STALL_TIMEOUT < FIRST_FRAME_TIMEOUT);
+    }
 
     #[test]
     fn rounds_down_to_even_dimensions() {

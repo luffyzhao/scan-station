@@ -122,7 +122,7 @@ const fn frame_format_rank(format: FrameFormat) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::camera_types::CameraSource;
+    use crate::data::camera_types::{CameraSource, RtspTransport};
     use nokhwa::utils::Resolution;
 
     fn request() -> OpenCameraRequest {
@@ -131,6 +131,7 @@ mod tests {
             width: 640,
             height: 480,
             fps: 30,
+            rtsp_transport: RtspTransport::default(),
         }
     }
 

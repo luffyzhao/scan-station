@@ -57,7 +57,7 @@ async function onAdded() {
       <div v-else class="mrec-empty">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="6" width="13" height="12"/><path d="m16 10 5-3v10l-5-3"/></svg>
         <strong>尚未添加录制源</strong>
-        <span>从下方添加本机设备或网络 RTSP。</span>
+        <span>从下方添加本机设备或网络流。</span>
       </div>
       <footer class="mrec-foot">
         <button class="ui-button ui-button-primary ui-button-full" type="button" @click="editingId = ''">

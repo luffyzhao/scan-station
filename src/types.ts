@@ -46,6 +46,8 @@ export interface WorkbenchStatus {
   upload: UploadSnapshot;
 }
 
+export type RtspTransport = "tcp" | "udp" | "udp_multicast";
+
 export interface SourceDraft {
   mode: "device" | "rtsp";
   deviceIndex: number;
@@ -54,6 +56,8 @@ export interface SourceDraft {
   height: number;
   fps: number;
   rtspUrl: string;
+  /** 仅 rtsp:// 与 rtsps:// 生效，其余协议忽略。 */
+  rtspTransport: RtspTransport;
 }
 
 export interface UploadSnapshot {

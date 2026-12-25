@@ -2875,6 +2875,7 @@ dependencies = [
  "chrono",
  "crossbeam-channel",
  "ffmpeg-next",
+ "ffmpeg-sys-next",
  "hex",
  "hmac",
  "image",

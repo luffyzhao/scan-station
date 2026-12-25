@@ -3,7 +3,8 @@ import { computed, ref, watch } from "vue";
 import type { SourceDraft } from "../types";
 import {
   errorText,
-  validRtspUrl,
+  isRtspUrl,
+  validStreamUrl,
   validateSourceDraft,
   type WorkbenchContext,
 } from "../composables/useCamera";
@@ -20,6 +21,7 @@ const draft = ref<SourceDraft>({
   height: 1080,
   fps: 30,
   rtspUrl: "",
+  rtspTransport: "tcp",
 });
 const applying = ref(false);
 const applyError = ref("");
@@ -44,6 +46,7 @@ watch(
           height: 1080,
           fps: 30,
           rtspUrl: "",
+          rtspTransport: "tcp",
         };
     applyError.value = "";
   },
@@ -55,7 +58,8 @@ const selectedDevice = computed(() =>
   props.workbench.devices.value.find((device) => device.index === draft.value.deviceIndex),
 );
 const formats = computed(() => selectedDevice.value?.formats ?? []);
-const rtspValid = computed(() => validRtspUrl(draft.value.rtspUrl));
+const rtspValid = computed(() => validStreamUrl(draft.value.rtspUrl));
+const showTransport = computed(() => isRtspUrl(draft.value.rtspUrl));
 
 function onDeviceChange() {
   draft.value.formatIndex = -1;
@@ -119,7 +123,7 @@ async function apply() {
           <label>信号源类型</label>
           <div class="ui-segmented" role="group" aria-label="录制源类型">
             <button data-autofocus type="button" :class="{ 'is-active': draft.mode === 'device' }" :aria-pressed="draft.mode === 'device'" @click="draft.mode = 'device'">本机设备</button>
-            <button type="button" :class="{ 'is-active': draft.mode === 'rtsp' }" :aria-pressed="draft.mode === 'rtsp'" @click="draft.mode = 'rtsp'">网络 RTSP</button>
+            <button type="button" :class="{ 'is-active': draft.mode === 'rtsp' }" :aria-pressed="draft.mode === 'rtsp'" @click="draft.mode = 'rtsp'">网络流</button>
           </div>
         </div>
 
@@ -153,9 +157,17 @@ async function apply() {
 
         <template v-else>
           <div class="ui-field">
-            <label for="mrsm-rtsp">RTSP 地址</label>
-            <input id="mrsm-rtsp" v-model.trim="draft.rtspUrl" type="text" inputmode="url" placeholder="rtsp://192.168.1.10:554/live" spellcheck="false" autocomplete="off">
-            <p class="ui-field-help" :class="{ 'is-warning': draft.rtspUrl.length > 0 && !rtspValid }">{{ rtspValid || !draft.rtspUrl ? "分辨率与帧率取自码流，强制 TCP 传输" : "需以 rtsp:// 或 rtsps:// 开头，不能包含空格" }}</p>
+            <label for="mrsm-rtsp">流地址</label>
+            <input id="mrsm-rtsp" v-model.trim="draft.rtspUrl" type="text" inputmode="url" placeholder="rtsp://、rtmp:// 或 https://…/index.m3u8" spellcheck="false" autocomplete="off">
+            <p class="ui-field-help" :class="{ 'is-warning': draft.rtspUrl.length > 0 && !rtspValid }">{{ rtspValid || !draft.rtspUrl ? "支持 RTSP / RTMP / HLS / HTTP-FLV，分辨率与帧率取自码流" : "需以 rtsp://、rtmp://、http(s):// 等开头，不能包含空格" }}</p>
+          </div>
+          <div v-if="showTransport" class="ui-field">
+            <label for="mrsm-transport">RTSP 传输</label>
+            <select id="mrsm-transport" v-model="draft.rtspTransport">
+              <option value="tcp">TCP（兼容性最好）</option>
+              <option value="udp">UDP（低延迟，丢包会花屏）</option>
+              <option value="udp_multicast">UDP 组播（一对多）</option>
+            </select>
           </div>
           <div class="ui-field">
             <label for="mrsm-rfps">录制帧率基准</label>

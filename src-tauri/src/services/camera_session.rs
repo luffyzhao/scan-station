@@ -140,13 +140,18 @@ fn open_source(
             })
         }
         CameraSource::Rtsp { url } => {
-            let session = RtspSession::open(url, frame_tx.clone(), Arc::clone(dropped))?;
+            let session = RtspSession::open(
+                url,
+                request.rtsp_transport,
+                frame_tx.clone(),
+                Arc::clone(dropped),
+            )?;
             let width = session.width();
             let height = session.height();
             let label = session.label().to_string();
             let fps = request.fps;
             tracing::info!(
-                "{} RTSP 出流：{width}x{height}，编码帧率参数 {fps}fps",
+                "{} 网络流出流：{width}x{height}，编码帧率参数 {fps}fps",
                 channel_id
             );
 

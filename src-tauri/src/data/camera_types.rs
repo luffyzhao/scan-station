@@ -43,8 +43,37 @@ pub struct CameraDevice {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum CameraSource {
-    Device { index: u32 },
-    Rtsp { url: String },
+    Device {
+        index: u32,
+    },
+    /// 网络流：rtsp/rtsps/rtmp/http(s)（HLS、HTTP-FLV）。variant 名保留 Rtsp 以兼容既有配置与前端协议。
+    Rtsp {
+        url: String,
+    },
+}
+
+/// RTSP 传输层；仅对 rtsp:// 与 rtsps:// 生效，其他协议忽略。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RtspTransport {
+    /// 兼容性最好，走 RTSP 控制连接交织传输。
+    #[default]
+    Tcp,
+    /// 低延迟，丢包会花屏，适合局域网专线。
+    Udp,
+    /// 一对多组播，需要摄像头与交换机都开通组播。
+    UdpMulticast,
+}
+
+impl RtspTransport {
+    /// 对应 FFmpeg `rtsp_transport` 选项的取值。
+    pub fn as_ffmpeg_value(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+            Self::UdpMulticast => "udp_multicast",
+        }
+    }
 }
 
 impl Default for CameraSource {
@@ -52,6 +81,11 @@ impl Default for CameraSource {
         Self::Device { index: 0 }
     }
 }
+
+/// 网络流支持的协议：RTSP(S)、RTMP 全家、HTTP(S)（涵盖 HLS 与 HTTP-FLV）。
+const STREAM_SCHEMES: &[&str] = &[
+    "rtsp", "rtsps", "rtmp", "rtmps", "rtmpe", "rtmpt", "rtmpte", "rtmpts", "http", "https",
+];
 
 /// 隐藏 `rtsp://user:pass@host` 里的密码，避免出现在日志和界面状态里。
 pub(super) fn mask_credentials(url: &str) -> String {
@@ -85,6 +119,9 @@ pub struct OpenCameraRequest {
     pub height: u32,
     #[serde(default = "default_fps")]
     pub fps: u32,
+    /// RTSP 传输层；缺省 TCP，非 RTSP 协议忽略。
+    #[serde(default)]
+    pub rtsp_transport: RtspTransport,
 }
 
 const fn default_width() -> u32 {
@@ -117,13 +154,18 @@ impl OpenCameraRequest {
             CameraSource::Rtsp { url } => {
                 let url = url.trim();
                 if url.is_empty() {
-                    return Err("RTSP 地址不能为空".into());
+                    return Err("网络流地址不能为空".into());
                 }
-                if !(url.starts_with("rtsp://") || url.starts_with("rtsps://")) {
-                    return Err("RTSP 地址必须以 rtsp:// 或 rtsps:// 开头".into());
+                let scheme_end = url.find("://").ok_or("网络流地址缺少协议前缀")?;
+                let scheme = url[..scheme_end].to_ascii_lowercase();
+                if !STREAM_SCHEMES.contains(&scheme.as_str()) {
+                    return Err(
+                        "网络流地址必须以 rtsp://、rtsps://、rtmp://、http:// 或 https:// 开头"
+                            .into(),
+                    );
                 }
                 if url.chars().any(char::is_whitespace) {
-                    return Err("RTSP 地址不能包含空格".into());
+                    return Err("网络流地址不能包含空格".into());
                 }
                 Ok(())
             }
@@ -236,6 +278,7 @@ mod tests {
             width,
             height,
             fps,
+            rtsp_transport: RtspTransport::default(),
         }
     }
 
@@ -245,6 +288,7 @@ mod tests {
             width: 640,
             height: 480,
             fps: 30,
+            rtsp_transport: RtspTransport::default(),
         }
     }
 
@@ -258,16 +302,46 @@ mod tests {
     }
 
     #[test]
-    fn validates_rtsp_url_without_touching_dimensions() {
+    fn validates_stream_url_without_touching_dimensions() {
         assert!(
             rtsp_request("rtsp://192.168.1.10:8554/live")
                 .validate()
                 .is_ok()
         );
         assert!(rtsp_request("rtsps://host/live").validate().is_ok());
-        assert!(rtsp_request("http://host/live").validate().is_err());
+        assert!(rtsp_request("RTSP://HOST/live").validate().is_ok());
+        assert!(rtsp_request("rtmp://host/app/stream").validate().is_ok());
+        assert!(rtsp_request("rtmps://host/app/stream").validate().is_ok());
+        // HLS 与 HTTP-FLV 都走 http(s)。
+        assert!(
+            rtsp_request("https://host/live/index.m3u8")
+                .validate()
+                .is_ok()
+        );
+        assert!(rtsp_request("http://host/live.flv").validate().is_ok());
+        assert!(rtsp_request("srt://host:9000").validate().is_err());
+        assert!(rtsp_request("host/live").validate().is_err());
         assert!(rtsp_request("rtsp://host/li ve").validate().is_err());
         assert!(rtsp_request("").validate().is_err());
+    }
+
+    #[test]
+    fn rtsp_transport_defaults_to_tcp_and_maps_ffmpeg_values() {
+        let request: OpenCameraRequest =
+            serde_json::from_str(r#"{"source":{"kind":"rtsp","url":"rtsp://host/live"}}"#).unwrap();
+        assert_eq!(request.rtsp_transport, RtspTransport::Tcp);
+        assert_eq!(RtspTransport::Tcp.as_ffmpeg_value(), "tcp");
+        assert_eq!(RtspTransport::Udp.as_ffmpeg_value(), "udp");
+        assert_eq!(
+            RtspTransport::UdpMulticast.as_ffmpeg_value(),
+            "udp_multicast"
+        );
+
+        let udp: OpenCameraRequest = serde_json::from_str(
+            r#"{"source":{"kind":"rtsp","url":"rtsp://host/live"},"rtspTransport":"udp_multicast"}"#,
+        )
+        .unwrap();
+        assert_eq!(udp.rtsp_transport, RtspTransport::UdpMulticast);
     }
 
     #[test]

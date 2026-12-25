@@ -44,9 +44,7 @@ pub fn canonical_string(
     body: &[u8],
 ) -> String {
     let body_hash = hex::encode(Sha256::digest(body));
-    format!(
-        "{method}\n{path_and_query}\n{timestamp_ms}\n{nonce}\n{idempotency_key}\n{body_hash}"
-    )
+    format!("{method}\n{path_and_query}\n{timestamp_ms}\n{nonce}\n{idempotency_key}\n{body_hash}")
 }
 
 pub struct SignatureHeaders {
@@ -146,11 +144,32 @@ mod tests {
             .unwrap()
             .signature
         };
-        assert_ne!(base.signature, mutate("secret-B", "/upload", "nonce1", "QUJDMTIz", body));
-        assert_ne!(base.signature, mutate("secret-A", "/other", "nonce1", "QUJDMTIz", body));
-        assert_ne!(base.signature, mutate("secret-A", "/upload", "nonce2", "QUJDMTIz", body));
-        assert_ne!(base.signature, mutate("secret-A", "/upload", "nonce1", "T1RoZXI=", body));
-        assert_ne!(base.signature, mutate("secret-A", "/upload", "nonce1", "QUJDMTIz", br#"{"text":"XXX"}"#));
+        assert_ne!(
+            base.signature,
+            mutate("secret-B", "/upload", "nonce1", "QUJDMTIz", body)
+        );
+        assert_ne!(
+            base.signature,
+            mutate("secret-A", "/other", "nonce1", "QUJDMTIz", body)
+        );
+        assert_ne!(
+            base.signature,
+            mutate("secret-A", "/upload", "nonce2", "QUJDMTIz", body)
+        );
+        assert_ne!(
+            base.signature,
+            mutate("secret-A", "/upload", "nonce1", "T1RoZXI=", body)
+        );
+        assert_ne!(
+            base.signature,
+            mutate(
+                "secret-A",
+                "/upload",
+                "nonce1",
+                "QUJDMTIz",
+                br#"{"text":"XXX"}"#
+            )
+        );
     }
 
     #[test]

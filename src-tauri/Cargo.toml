@@ -37,6 +37,9 @@ sha2 = "0.11"
 hex = "0.4"
 thiserror = "2"
 ffmpeg-next = { version = "9.1.0", default-features = false, features = ["codec", "format", "software-scaling"] }
+# 硬件解码回退软解需要 hwcontext 裸 API（av_hwframe_transfer_data / hw_frames_ctx），
+# 与 ffmpeg-next 锁同一版本，特性由依赖图统一，不引入新编译单元。
+ffmpeg-sys-next = { version = "9.1.1", default-features = false }
 # cuda：注册 CUDA ExecutionProvider，有 NVIDIA GPU 时走 GPU 推理。
 # 仅 Windows 编译 cuda：Linux 上 cuda feature 会强制找 CUDA Toolkit，非 GPU 机器直接编译失败。
 # default-features=false 去掉 annotate/visualize 等无关依赖；不启用 cuda-preprocess，避免 cudarc/TensorRT 重依赖。

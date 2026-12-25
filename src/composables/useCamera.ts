@@ -73,12 +73,18 @@ export function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export function validRtspUrl(url: string): boolean {
-  return /^rtsps?:\/\/\S+$/i.test(url.trim());
+/** 网络流地址：RTSP(S)、RTMP 全家、HTTP(S)（HLS 与 HTTP-FLV），与后端 STREAM_SCHEMES 一致。 */
+export function validStreamUrl(url: string): boolean {
+  return /^(?:rtsps?|rtmps?|rtmpe|rtmpt|rtmpte|rtmpts|https?):\/\/\S+$/i.test(url.trim());
 }
 
-export function normalizeRtspUrl(url: string): string {
-  return url.trim().replace(/^rtsps?:\/\//i, (scheme) => scheme.toLowerCase());
+/** 传输层选项只对 RTSP(S) 生效，用它决定前端是否展示传输选择。 */
+export function isRtspUrl(url: string): boolean {
+  return /^rtsps?:\/\//i.test(url.trim());
+}
+
+export function normalizeStreamUrl(url: string): string {
+  return url.trim().replace(/^([a-z][a-z0-9]*)(:\/\/)/i, (_, scheme: string, sep: string) => scheme.toLowerCase() + sep);
 }
 
 /** 与后端 OpenCameraRequest::validate 保持同一约束。 */
@@ -87,9 +93,9 @@ export function validateSourceDraft(draft: SourceDraft): string {
     return "帧率必须是 1–120 的整数。";
   }
   if (draft.mode === "rtsp") {
-    return validRtspUrl(draft.rtspUrl)
+    return validStreamUrl(draft.rtspUrl)
       ? ""
-      : "请填写有效的 RTSP 地址（rtsp:// 或 rtsps:// 开头，且不含空格）。";
+      : "请填写有效的流地址（rtsp://、rtmp://、http:// 等开头，且不含空格）。";
   }
   if (!Number.isInteger(draft.deviceIndex) || draft.deviceIndex < 0) return "请先选择摄像头设备。";
   if (
@@ -128,6 +134,7 @@ function createChannel(
     height: role === "monitor" ? 720 : 1080,
     fps: 30,
     rtspUrl: snapshot?.config.rtspUrls[channelId] ?? "",
+    rtspTransport: "tcp",
   });
   const status = ref<CameraStatus>(emptyCameraStatus(channelId, role));
   const previewStreamUrl = ref("");
@@ -148,7 +155,7 @@ function createChannel(
     () => status.value.state !== "idle" && status.value.deviceName != null,
   );
   const busy = computed(() => operation.value !== "");
-  const rtspUrlValid = computed(() => validRtspUrl(draft.rtspUrl));
+  const rtspUrlValid = computed(() => validStreamUrl(draft.rtspUrl));
   const canOpen = computed(() => validateSourceDraft(draft) === "");
   const isRecording = computed(
     () => status.value.state === "recording" || status.value.state === "stopping",
@@ -231,7 +238,7 @@ function createChannel(
     }
     const source: CameraSource =
       draft.mode === "rtsp"
-        ? { kind: "rtsp", url: normalizeRtspUrl(draft.rtspUrl) }
+        ? { kind: "rtsp", url: normalizeStreamUrl(draft.rtspUrl) }
         : { kind: "device", index: draft.deviceIndex };
     operation.value = "open";
     markMutation();
@@ -252,6 +259,7 @@ function createChannel(
           width: draft.width,
           height: draft.height,
           fps: draft.fps,
+          rtspTransport: draft.rtspTransport,
         },
       });
       if (disposed.value) return;
@@ -474,7 +482,7 @@ export function useWorkbench(snapshot?: InitialSnapshot) {
     if (next.mode === "device" && !devices.value.some((device) => device.index === next.deviceIndex)) {
       throw new Error("所选设备已不在设备列表中，请刷新后重新选择。");
     }
-    const normalized = { ...next, rtspUrl: normalizeRtspUrl(next.rtspUrl) };
+    const normalized = { ...next, rtspUrl: normalizeStreamUrl(next.rtspUrl) };
     if (normalized.mode === "rtsp") {
       await invoke<void>("save_rtsp_url", {
         channelId,

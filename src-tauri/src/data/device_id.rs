@@ -63,7 +63,9 @@ fn derive_code() -> Result<String, String> {
         .filter(|part| !part.is_empty() && !is_placeholder(part))
         .collect();
     if valid.is_empty() {
-        return Err("无法读取本机硬件标识（SMBIOS UUID / 磁盘序列号），请在服务端手动登记机器码".into());
+        return Err(
+            "无法读取本机硬件标识（SMBIOS UUID / 磁盘序列号），请在服务端手动登记机器码".into(),
+        );
     }
     let digest = Sha256::digest(valid.join("|").as_bytes());
     let hex = hex::encode_upper(&digest[..8]);
@@ -104,10 +106,22 @@ fn hardware_parts() -> Vec<String> {
         parts.extend(text.split('|').map(str::to_string));
     }
     // PowerShell 受限时的兜底（Win10/部分 Win11 仍保留 wmic）。
-    if parts.iter().all(|part| is_placeholder(part) || part.trim().is_empty()) {
+    if parts
+        .iter()
+        .all(|part| is_placeholder(part) || part.trim().is_empty())
+    {
         for (args, index) in [
             (&["csproduct", "get", "UUID"][..], 1),
-            (&["logicaldisk", "where", "DeviceID='C:'", "get", "VolumeSerialNumber"][..], 1),
+            (
+                &[
+                    "logicaldisk",
+                    "where",
+                    "DeviceID='C:'",
+                    "get",
+                    "VolumeSerialNumber",
+                ][..],
+                1,
+            ),
         ] {
             if let Ok(output) = Command::new("wmic").args(args).output()
                 && output.status.success()
@@ -173,7 +187,8 @@ mod tests {
 
     #[test]
     fn cache_roundtrip_and_invalid_rejected() {
-        let path = std::env::temp_dir().join(format!("device-id-{}-{}.txt", std::process::id(), now_ms()));
+        let path =
+            std::env::temp_dir().join(format!("device-id-{}-{}.txt", std::process::id(), now_ms()));
         write_cached(&path, "0123-4567-89AB-CDEF").unwrap();
         assert_eq!(read_cached(&path).as_deref(), Some("0123-4567-89AB-CDEF"));
         fs::write(&path, "garbage\n").unwrap();

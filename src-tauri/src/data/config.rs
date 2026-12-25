@@ -26,6 +26,9 @@ pub struct AppConfig {
     /// 各通道最近使用的 RTSP 地址，key 为稳定 channelId。
     #[serde(default)]
     pub rtsp_urls: HashMap<String, String>,
+    /// 各通道网络流的 RTSP 传输层，key 与 rtsp_urls 一致；缺省 TCP。
+    #[serde(default)]
+    pub rtsp_transports: HashMap<String, super::camera_types::RtspTransport>,
     /// 持久化录制源列表；缺省迁移为单路 b，显式空数组表示全部移除。
     #[serde(default = "default_recorder_ids")]
     pub recorder_ids: Vec<String>,
@@ -161,6 +164,7 @@ impl Default for AppConfig {
             confidence: default_confidence(),
             iou: default_iou(),
             rtsp_urls: HashMap::new(),
+            rtsp_transports: HashMap::new(),
             recorder_ids: default_recorder_ids(),
             legacy_rtsp_url: None,
             legacy_rtsp_url_a: None,

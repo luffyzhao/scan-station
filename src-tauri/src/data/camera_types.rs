@@ -53,7 +53,7 @@ pub enum CameraSource {
 }
 
 /// RTSP 传输层；仅对 rtsp:// 与 rtsps:// 生效，其他协议忽略。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RtspTransport {
     /// 兼容性最好，走 RTSP 控制连接交织传输。

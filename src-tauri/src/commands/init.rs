@@ -1,7 +1,7 @@
 //! 初始化与配置命令。
 
 use super::run_blocking;
-use crate::data::camera_types::CameraDevice;
+use crate::data::camera_types::{CameraDevice, RtspTransport};
 use crate::data::config::AppConfig;
 use crate::data::model_pool::ManagedModelPool;
 use crate::data::state::ManagedInit;
@@ -50,11 +50,22 @@ pub fn get_initial_snapshot(init: State<'_, ManagedInit>) -> Result<InitialSnaps
 
 /// RTSP 地址是前端唯一可编辑的持久化字段：单独更新，
 /// 监听参数只能手改 config.json，绝不能被前端的默认值覆盖回去。
+/// transport 随地址一起持久化，省略时保留既有选择。
 #[tauri::command]
-pub async fn save_rtsp_url(app: AppHandle, channel_id: String, url: String) -> Result<(), String> {
+pub async fn save_rtsp_url(
+    app: AppHandle,
+    channel_id: String,
+    url: String,
+    transport: Option<RtspTransport>,
+) -> Result<(), String> {
     run_blocking(move || {
         AppConfig::update(&app, |config| {
-            config.rtsp_urls.insert(channel_id, url.trim().to_string());
+            config
+                .rtsp_urls
+                .insert(channel_id.clone(), url.trim().to_string());
+            if let Some(transport) = transport {
+                config.rtsp_transports.insert(channel_id, transport);
+            }
             Ok(())
         })?;
         Ok(())

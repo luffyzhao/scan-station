@@ -134,7 +134,7 @@ function createChannel(
     height: role === "monitor" ? 720 : 1080,
     fps: 30,
     rtspUrl: snapshot?.config.rtspUrls[channelId] ?? "",
-    rtspTransport: "tcp",
+    rtspTransport: snapshot?.config.rtspTransports[channelId] ?? "tcp",
   });
   const status = ref<CameraStatus>(emptyCameraStatus(channelId, role));
   const previewStreamUrl = ref("");
@@ -249,7 +249,11 @@ function createChannel(
     if (role === "recorder") recordingResult.value = null;
     try {
       if (source.kind === "rtsp") {
-        await invoke<void>("save_rtsp_url", { channelId, url: source.url });
+        await invoke<void>("save_rtsp_url", {
+          channelId,
+          url: source.url,
+          transport: draft.rtspTransport,
+        });
       }
       const streamUrl = await ensurePreviewStreamUrl();
       const current = await invoke<CameraStatus>("open_camera", {
@@ -487,6 +491,7 @@ export function useWorkbench(snapshot?: InitialSnapshot) {
       await invoke<void>("save_rtsp_url", {
         channelId,
         url: normalized.rtspUrl,
+        transport: normalized.rtspTransport,
       });
     }
     if (!disposed.value) Object.assign(channel.draft, normalized);

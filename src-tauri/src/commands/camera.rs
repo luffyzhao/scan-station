@@ -78,6 +78,7 @@ pub async fn remove_recorder(
         if let Err(error) = AppConfig::update(&app, |config| {
             config.recorder_ids.retain(|id| id != &channel_id);
             config.rtsp_urls.remove(&channel_id);
+            config.rtsp_transports.remove(&channel_id);
             Ok(())
         }) {
             // 配置未落盘则恢复一个已关闭的通道，前端可以继续展示并重试移除。

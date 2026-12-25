@@ -140,6 +140,7 @@ export interface AppConfig {
   confidence: number;
   iou: number;
   rtspUrls: Record<string, string>;
+  rtspTransports: Record<string, RtspTransport>;
   recorderIds: string[];
   previewWidth: number;
   uploadUrl: string;

@@ -36,6 +36,16 @@ pub async fn open_camera(
 }
 
 #[tauri::command]
+pub async fn restart_camera(
+    app: AppHandle,
+    manager: State<'_, ManagedCamera>,
+    channel_id: String,
+) -> Result<CameraStatus, String> {
+    let manager = manager.0.clone();
+    run_blocking(move || manager.restart(app, &channel_id)).await
+}
+
+#[tauri::command]
 pub async fn close_camera(
     manager: State<'_, ManagedCamera>,
     channel_id: String,

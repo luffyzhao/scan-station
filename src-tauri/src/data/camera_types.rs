@@ -208,6 +208,8 @@ pub struct CameraStatus {
     pub captured_frames: u64,
     pub encoded_frames: u64,
     pub dropped_frames: u64,
+    /// 持续无帧的连接状态；与 state 分离，断连时仍能识别并收尾活动录制。
+    pub disconnected: bool,
     pub output_path: Option<PathBuf>,
     pub recording_started_at_ms: Option<u64>,
     pub last_error: Option<String>,
@@ -227,6 +229,7 @@ impl CameraStatus {
             captured_frames: 0,
             encoded_frames: 0,
             dropped_frames: 0,
+            disconnected: false,
             output_path: None,
             recording_started_at_ms: None,
             last_error: None,
@@ -277,6 +280,14 @@ impl RecordingResult {
             segment_count: 1,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraConnectionEvent {
+    pub channel_id: String,
+    pub disconnected: bool,
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

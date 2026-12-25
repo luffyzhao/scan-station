@@ -5,12 +5,13 @@ import { emptyMonitorStatus, errorText, type CameraChannelContext } from "./useC
 
 /** 监听 composable 只绑定 monitor 角色通道；V4 传入 a。 */
 export function useMonitor(camera: CameraChannelContext) {
-  const { status, cameraOpen, busy, operation, errorMessage, clearError, disposed } = camera;
+  const { status, cameraOpen, disconnected, busy, operation, errorMessage, clearError, disposed } = camera;
 
   const monitorRunning = computed(() => status.value.monitor.running);
   const monitorStateText = computed(() => {
     if (operation.value === "monitor-start") return "正在启动…";
     if (operation.value === "monitor-stop") return "正在停止…";
+    if (disconnected.value && monitorRunning.value) return "断连暂停";
     return monitorRunning.value ? "监听中" : "已停止";
   });
   const frameWidth = computed(() => status.value.width ?? camera.draft.width);
@@ -29,7 +30,7 @@ export function useMonitor(camera: CameraChannelContext) {
   });
 
   async function startMonitoring() {
-    if (camera.role !== "monitor" || busy.value || !cameraOpen.value || monitorRunning.value) return;
+    if (camera.role !== "monitor" || busy.value || !cameraOpen.value || disconnected.value || monitorRunning.value) return;
     operation.value = "monitor-start";
     camera.markMutation();
     clearError();

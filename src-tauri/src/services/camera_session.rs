@@ -9,7 +9,8 @@ use super::recorder::{
 };
 use crate::data::camera_device as device;
 use crate::data::camera_types::{
-    CameraRole, CameraSource, CameraState, CameraStatus, OpenCameraRequest, RecordingResult,
+    CameraConnectionEvent, CameraRole, CameraSource, CameraState, CameraStatus, OpenCameraRequest,
+    RecordingResult,
 };
 use crate::data::encoder::{DEFAULT_SEGMENT_DURATION, EncoderConfig};
 use crate::data::frame::SourceFrame;
@@ -30,6 +31,8 @@ use tauri::{AppHandle, Emitter};
 
 const FRAME_QUEUE_SIZE: usize = 4;
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(200);
+/// 1 FPS 也是合法配置，阈值需留出多帧余量；网络读超时同为 5 秒。
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) type SharedStatus = Arc<RwLock<CameraStatus>>;
 
@@ -81,6 +84,7 @@ pub struct CameraSession {
     channel_id: String,
     role: CameraRole,
     source: CaptureSource,
+    request: OpenCameraRequest,
     control_tx: Sender<ControlCommand>,
     worker: Option<JoinHandle<()>>,
     encoder_command_tx: Option<Sender<EncoderCommand>>,
@@ -99,6 +103,7 @@ fn open_source(
     request: &OpenCameraRequest,
     frame_tx: &Sender<SourceFrame>,
     dropped: &Arc<AtomicU64>,
+    disconnect_tx: &Sender<()>,
 ) -> Result<OpenedSource, String> {
     match &request.source {
         CameraSource::Device { index } => {
@@ -145,6 +150,7 @@ fn open_source(
                 request.rtsp_transport,
                 frame_tx.clone(),
                 Arc::clone(dropped),
+                disconnect_tx.clone(),
             )?;
             let width = session.width();
             let height = session.height();
@@ -185,6 +191,7 @@ impl CameraSession {
         };
         let (frame_tx, frame_rx) = bounded::<SourceFrame>(FRAME_QUEUE_SIZE);
         let (control_tx, control_rx) = bounded::<ControlCommand>(16);
+        let (disconnect_tx, disconnect_rx) = bounded::<()>(1);
         dropped_frames.store(0, Ordering::Relaxed);
 
         let OpenedSource {
@@ -193,7 +200,13 @@ impl CameraSession {
             height,
             fps,
             label,
-        } = open_source(&channel_id, request, &frame_tx, &dropped_frames)?;
+        } = open_source(
+            &channel_id,
+            request,
+            &frame_tx,
+            &dropped_frames,
+            &disconnect_tx,
+        )?;
 
         {
             let mut current = status.write().map_err(|_| "状态锁已损坏")?;
@@ -239,6 +252,7 @@ impl CameraSession {
         let worker_status = Arc::clone(&status);
         let worker_monitor_status = Arc::clone(&monitor_status);
         let worker_dropped = Arc::clone(&dropped_frames);
+        let network_source = matches!(&source, CaptureSource::Network(_));
         let worker_name = format!("camera-pipeline-{channel_id}");
         let worker_channel_id = channel_id.clone();
         let worker = thread::Builder::new()
@@ -250,9 +264,11 @@ impl CameraSession {
                     role,
                     frame_rx,
                     control_rx,
+                    disconnect_rx,
                     worker_status,
                     worker_monitor_status,
                     worker_dropped,
+                    network_source,
                     width,
                     height,
                     encoder_frame_tx,
@@ -274,6 +290,7 @@ impl CameraSession {
             channel_id,
             role,
             source,
+            request: request.clone(),
             control_tx,
             worker: Some(worker),
             encoder_command_tx,
@@ -391,6 +408,10 @@ impl CameraSession {
             .map_err(|_| "停止监听时处理线程异常退出".to_string())?
     }
 
+    pub fn request(&self) -> &OpenCameraRequest {
+        &self.request
+    }
+
     pub fn status(&self) -> CameraStatus {
         let mut status = self
             .status
@@ -431,9 +452,11 @@ fn run_worker(
     role: CameraRole,
     frame_rx: Receiver<SourceFrame>,
     control_rx: Receiver<ControlCommand>,
+    disconnect_rx: Receiver<()>,
     status: SharedStatus,
     monitor_status: SharedMonitorStatus,
     dropped_frames: Arc<AtomicU64>,
+    network_source: bool,
     width: u32,
     height: u32,
     encoder_frame_tx: Option<Sender<EncoderFrame>>,
@@ -444,6 +467,8 @@ fn run_worker(
     let mut recording_gate = false;
     let mut rgb = vec![0; width as usize * height as usize * 3];
     let mut last_preview = Instant::now() - PREVIEW_INTERVAL;
+    let mut last_frame = Instant::now();
+    let mut disconnected = false;
     let mut diag_frames = 0u32;
     let mut diag_decode = Duration::ZERO;
     let mut diag_preview = Duration::ZERO;
@@ -454,6 +479,24 @@ fn run_worker(
         while let Ok(command) = control_rx.try_recv() {
             if handle_control(command, &mut monitor, &monitor_status, &mut recording_gate) {
                 break 'worker;
+            }
+        }
+
+        // 网络读取线程在打印重连日志的同一过渡点发信号，最多等待一个 50ms 收帧周期。
+        while disconnect_rx.try_recv().is_ok() {
+            disconnected = true;
+            // 断连信号之前的队列帧属于旧连接，不能拿它们误判恢复或刷新预览。
+            // 若重连极快，最多舍弃新连接的首批帧，下一张有效帧仍会立即恢复。
+            while frame_rx.try_recv().is_ok() {}
+            if update_connection(
+                &app,
+                &channel_id,
+                &status,
+                &preview_hub,
+                network_source,
+                true,
+            ) {
+                tracing::info!("{channel_id} 断连状态已即时通知前端");
             }
         }
 
@@ -483,6 +526,23 @@ fn run_worker(
                         continue;
                     }
                 };
+
+                last_frame = Instant::now();
+                if disconnected {
+                    disconnected = false;
+                    if update_connection(
+                        &app,
+                        &channel_id,
+                        &status,
+                        &preview_hub,
+                        network_source,
+                        false,
+                    ) {
+                        // 恢复帧必须立即发布，前端也会通过连接事件刷新 MJPEG URL。
+                        last_preview = Instant::now() - PREVIEW_INTERVAL;
+                        tracing::info!("{channel_id} 已恢复接收画面并通知前端");
+                    }
+                }
 
                 let captured_at = Instant::now();
                 let dropped = dropped_frames.load(Ordering::Relaxed);
@@ -554,8 +614,32 @@ fn run_worker(
                     diag_since = Instant::now();
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                if !disconnected && last_frame.elapsed() >= DISCONNECT_TIMEOUT {
+                    disconnected = true;
+                    if update_connection(
+                        &app,
+                        &channel_id,
+                        &status,
+                        &preview_hub,
+                        network_source,
+                        true,
+                    ) {
+                        tracing::warn!("{channel_id} 超过 {DISCONNECT_TIMEOUT:?} 未收到画面");
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                update_connection(
+                    &app,
+                    &channel_id,
+                    &status,
+                    &preview_hub,
+                    network_source,
+                    true,
+                );
+                break;
+            }
         }
     }
 }
@@ -612,6 +696,56 @@ fn handle_control(
     }
 }
 
+fn set_disconnected(status: &SharedStatus, network_source: bool, disconnected: bool) -> bool {
+    let Ok(mut current) = status.write() else {
+        return false;
+    };
+    if current.disconnected == disconnected {
+        return false;
+    }
+    current.disconnected = disconnected;
+    current.last_error = disconnected.then(|| {
+        if network_source {
+            "网络流连接中断，正在自动重连；也可手动重新连接或关闭。".to_string()
+        } else {
+            format!(
+                "超过 {} 秒未收到摄像头画面，设备可能已断开；请检查连接后重新连接或关闭。",
+                DISCONNECT_TIMEOUT.as_secs()
+            )
+        }
+    });
+    true
+}
+
+/// 状态、预览帧槽和前端事件在同一过渡点更新；事件只携带轻量连接元数据。
+fn update_connection(
+    app: &AppHandle,
+    channel_id: &str,
+    status: &SharedStatus,
+    preview_hub: &PreviewHub,
+    network_source: bool,
+    disconnected: bool,
+) -> bool {
+    if !set_disconnected(status, network_source, disconnected) {
+        return false;
+    }
+    if disconnected {
+        // 新 MJPEG 连接不能在恢复事件后先拿到断连前的缓存帧。
+        preview_hub.clear_channel(channel_id);
+    }
+    if let Ok(current) = status.read() {
+        let event = CameraConnectionEvent {
+            channel_id: channel_id.to_string(),
+            disconnected: current.disconnected,
+            last_error: current.last_error.clone(),
+        };
+        if let Err(error) = app.emit("camera-connection", event) {
+            tracing::error!("发送摄像头连接状态事件失败：{error}");
+        }
+    }
+    true
+}
+
 fn set_frame_error(status: &SharedStatus, recording: bool, error: String) {
     if let Ok(mut current) = status.write() {
         if recording {
@@ -660,6 +794,34 @@ mod tests {
             result.recv().unwrap().unwrap();
             assert_eq!(gate, enabled);
         }
+    }
+
+    #[test]
+    fn disconnect_preserves_recording_and_recovers_connection_error() {
+        let status = SharedStatus::default();
+        status.write().unwrap().state = CameraState::Recording;
+
+        set_disconnected(&status, false, true);
+        {
+            let current = status.read().unwrap();
+            assert!(current.disconnected);
+            assert_eq!(current.state, CameraState::Recording);
+            assert!(current.last_error.as_deref().unwrap().contains("重新连接"));
+        }
+
+        set_disconnected(&status, false, false);
+        let current = status.read().unwrap();
+        assert!(!current.disconnected);
+        assert_eq!(current.state, CameraState::Recording);
+        assert_eq!(current.last_error, None);
+    }
+
+    #[test]
+    fn network_disconnect_mentions_automatic_reconnect() {
+        let status = SharedStatus::default();
+        set_disconnected(&status, true, true);
+        let current = status.read().unwrap();
+        assert!(current.last_error.as_deref().unwrap().contains("自动重连"));
     }
 
     #[test]

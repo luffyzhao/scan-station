@@ -134,6 +134,7 @@ impl RtspSession {
         transport: RtspTransport,
         frame_tx: Sender<SourceFrame>,
         dropped: Arc<AtomicU64>,
+        disconnect_tx: Sender<()>,
     ) -> Result<Self, String> {
         ffmpeg::init().map_err(|error| format!("初始化 FFmpeg 失败：{error}"))?;
 
@@ -151,6 +152,7 @@ impl RtspSession {
                     transport,
                     frame_tx,
                     dropped,
+                    disconnect_tx,
                     reader_stop,
                     info_tx,
                 )
@@ -224,39 +226,66 @@ fn reader_loop(
     transport: RtspTransport,
     frame_tx: Sender<SourceFrame>,
     dropped: Arc<AtomicU64>,
+    disconnect_tx: Sender<()>,
     stop: Arc<AtomicBool>,
     info_tx: Sender<Result<StreamInfo, String>>,
 ) {
     let mut pending_info = Some(info_tx);
     let mut delay = RECONNECT_DELAY;
+    let mut reconnect_sequence = 0u64;
 
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
         }
 
-        match run_stream(&url, transport, &frame_tx, &dropped, &stop, &mut pending_info) {
+        // 只有已经成功出过首帧的会话才上报断连，避免把打开阶段的静默重试
+        // 留成过期事件，在 open 返回后误伤正常画面。
+        let established = pending_info.is_none();
+        let notify_disconnect = || {
+            if established {
+                let _ = disconnect_tx.try_send(());
+            }
+        };
+        reconnect_sequence = reconnect_sequence.saturating_add(1);
+        match run_stream(
+            &url,
+            transport,
+            &frame_tx,
+            &dropped,
+            &stop,
+            &mut pending_info,
+            &mut delay,
+        ) {
             Ok(()) => {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                tracing::warn!("网络流结束，{delay:?} 后重连");
+                notify_disconnect();
+                tracing::warn!(
+                    "网络流结束，{delay:?} 后进行第 {reconnect_sequence} 次重连"
+                );
             }
             Err(failure) => {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
+                notify_disconnect();
                 match failure {
                     StreamFailure::Report(message) => {
                         // 首帧之前的失败要立刻反馈给 open()，否则界面会一直等到超时。
                         if let Some(tx) = pending_info.take() {
                             let _ = tx.send(Err(message.clone()));
                         }
-                        tracing::warn!("网络流中断：{message}，{delay:?} 后重连");
+                        tracing::warn!(
+                            "网络流中断：{message}，{delay:?} 后进行第 {reconnect_sequence} 次重连"
+                        );
                     }
                     StreamFailure::Downgraded(message) => {
                         // 硬解已置否，下一条连接走软解；首帧窗口内不向 open() 报错。
-                        tracing::warn!("{message}，{delay:?} 后改用软件解码重连");
+                        tracing::warn!(
+                            "{message}，{delay:?} 后进行第 {reconnect_sequence} 次软件解码重连"
+                        );
                     }
                 }
             }
@@ -265,8 +294,12 @@ fn reader_loop(
         if !sleep_unless_stopped(delay, &stop) {
             return;
         }
-        delay = (delay * 2).min(MAX_RECONNECT_DELAY);
+        delay = next_reconnect_delay(delay);
     }
+}
+
+fn next_reconnect_delay(current: Duration) -> Duration {
+    (current * 2).min(MAX_RECONNECT_DELAY)
 }
 
 /// 各编码格式的硬解候选，按 NVIDIA → Intel → AMD 顺序探测。
@@ -466,6 +499,7 @@ fn run_stream(
     dropped: &Arc<AtomicU64>,
     stop: &Arc<AtomicBool>,
     info_tx: &mut Option<Sender<Result<StreamInfo, String>>>,
+    reconnect_delay: &mut Duration,
 ) -> Result<(), StreamFailure> {
     let interrupt = Arc::clone(stop);
     let mut options = Dictionary::new();
@@ -537,6 +571,10 @@ fn run_stream(
         }
 
         while decoder.video.receive_frame(&mut decoded).is_ok() {
+            if !decoded_any {
+                // 每次重新出流都证明连接已恢复，下次断连从 1 秒重新退避。
+                *reconnect_delay = RECONNECT_DELAY;
+            }
             decoded_any = true;
             // 硬解帧驻留显存，先下载到系统内存再交给 swscale。
             let mut downloaded = frame::Video::empty();
@@ -704,6 +742,27 @@ mod tests {
         assert!(!vendor_supported("hevc_cuvid", &intel_only));
         assert!(vendor_supported("hevc_qsv", &intel_only));
         assert!(!vendor_supported("hevc_amf", &intel_only));
+    }
+
+    #[test]
+    fn reconnect_backoff_continues_after_three_attempts() {
+        let mut delay = RECONNECT_DELAY;
+        let mut attempts = Vec::new();
+        for _ in 0..6 {
+            attempts.push(delay);
+            delay = next_reconnect_delay(delay);
+        }
+        assert_eq!(
+            attempts,
+            vec![1, 2, 4, 8, 8, 8]
+                .into_iter()
+                .map(Duration::from_secs)
+                .collect::<Vec<_>>()
+        );
+
+        // 与 run_stream 恢复首帧的处理一致：下次断连重新从 1 秒起步。
+        delay = RECONNECT_DELAY;
+        assert_eq!(next_reconnect_delay(delay), Duration::from_secs(2));
     }
 
     #[test]

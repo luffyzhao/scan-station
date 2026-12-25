@@ -4,6 +4,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { openPath } from "@tauri-apps/plugin-opener";
 import type {
   BarcodeDetection,
+  CameraConnection,
   CameraDevice,
   CameraPreview,
   CameraRole,
@@ -44,6 +45,7 @@ export function emptyCameraStatus(channelId: string, role: CameraRole): CameraSt
     capturedFrames: 0,
     encodedFrames: 0,
     droppedFrames: 0,
+    disconnected: false,
     outputPath: null,
     recordingStartedAtMs: null,
     lastError: null,
@@ -159,6 +161,7 @@ function createChannel(
   const cameraOpen = computed(
     () => status.value.state !== "idle" && status.value.deviceName != null,
   );
+  const disconnected = computed(() => status.value.disconnected);
   const busy = computed(() => operation.value !== "");
   const rtspUrlValid = computed(() => validStreamUrl(draft.rtspUrl));
   const canOpen = computed(() => validateSourceDraft(draft) === "");
@@ -194,12 +197,14 @@ function createChannel(
   const navText = computed(() => {
     const label = channelId.toUpperCase();
     if (operation.value === "open") return `${label} 打开中…`;
+    if (operation.value === "restart") return `${label} 重连中…`;
     if (operation.value === "close") return `${label} 关闭中…`;
     if (operation.value === "start") return `${label} 开始中…`;
     if (operation.value === "stop") return `${label} 收尾中…`;
     if (operation.value === "monitor-start") return `${label} 启动中…`;
     if (operation.value === "monitor-stop") return `${label} 停止中…`;
     if (status.value.state === "idle") return `${label} 已关闭`;
+    if (status.value.disconnected) return `${label} 连接中断`;
     if (status.value.state === "error") return `${label} 异常`;
     if (status.value.state === "stopping") return `${label} 收尾中…`;
     if (status.value.state === "recording") return `${label} 录制中`;
@@ -219,7 +224,7 @@ function createChannel(
   }
 
   function syncPreviewUrl() {
-    if (status.value.state === "idle") {
+    if (!cameraOpen.value) {
       previewUrl.value = "";
       previewCapturedAtMs.value = null;
       activeSource.value = null;
@@ -280,6 +285,46 @@ function createChannel(
       if (current.fps) draft.fps = current.fps;
     } catch (error) {
       if (!disposed.value) errorMessage.value = `${channelId.toUpperCase()} 打开失败：${errorText(error)}`;
+    } finally {
+      markMutation();
+      operation.value = "";
+    }
+  }
+
+  async function restartCamera() {
+    if (busy.value || !cameraOpen.value) return;
+    operation.value = "restart";
+    markMutation();
+    clearError();
+    previewUrl.value = "";
+    previewCapturedAtMs.value = null;
+    detections.value = [];
+    let finalizeError = "";
+    try {
+      const streamUrl = await ensurePreviewStreamUrl();
+      // 手动重连会销毁旧会话；先取回录像结果，避免已保存文件信息丢失。
+      if (role === "recorder" && status.value.state === "recording") {
+        try {
+          recordingResult.value = await invoke<RecordingResult>("stop_recording", { channelId });
+        } catch (error) {
+          finalizeError = errorText(error);
+        }
+      }
+      const current = await invoke<CameraStatus>("restart_camera", { channelId });
+      if (disposed.value) return;
+      status.value = current;
+      previewUrl.value = `${streamUrl}?t=${Date.now()}`;
+      if (current.width) draft.width = current.width;
+      if (current.height) draft.height = current.height;
+      if (current.fps) draft.fps = current.fps;
+      if (finalizeError) {
+        errorMessage.value = `${channelId.toUpperCase()} 已重连，但重连前录像收尾异常：${finalizeError}`;
+      }
+    } catch (error) {
+      if (!disposed.value) {
+        const prefix = finalizeError ? `录像收尾异常：${finalizeError}；` : "";
+        errorMessage.value = `${channelId.toUpperCase()} 重连失败：${prefix}${errorText(error)}`;
+      }
     } finally {
       markMutation();
       operation.value = "";
@@ -396,6 +441,7 @@ function createChannel(
     draft,
     status,
     cameraOpen,
+    disconnected,
     busy,
     operation,
     disposed,
@@ -424,6 +470,7 @@ function createChannel(
     ensurePreviewStreamUrl,
     syncPreviewUrl,
     openCamera,
+    restartCamera,
     closeCamera,
     startRecording,
     stopRecording,
@@ -460,6 +507,7 @@ export function useWorkbench(snapshot?: InitialSnapshot) {
   let clockTimer: number | undefined;
   let statusRequestInFlight = false;
   let previewUnlisten: UnlistenFn | null = null;
+  let connectionUnlisten: UnlistenFn | null = null;
   let detectionsUnlisten: UnlistenFn | null = null;
 
   async function refreshDevices() {
@@ -606,6 +654,34 @@ export function useWorkbench(snapshot?: InitialSnapshot) {
       if (disposed.value) unlistenPreview();
       else previewUnlisten = unlistenPreview;
 
+      const unlistenConnection = await listen<CameraConnection>("camera-connection", (event) => {
+        const channel = channels.value.find((item) => item.channelId === event.payload.channelId);
+        if (disposed.value || !channel) return;
+        // 让事件之前发出、之后返回的旧轮询整批失效，不能覆盖即时连接状态。
+        markMutation();
+        const disconnected = event.payload.disconnected;
+        channel.status.value = {
+          ...channel.status.value,
+          disconnected,
+          lastError: event.payload.lastError ?? null,
+        };
+        if (disconnected) {
+          channel.previewCapturedAtMs.value = null;
+          channel.detections.value = [];
+          return;
+        }
+        // 首张恢复帧已到达：立即重建 MJPEG 请求，不等待下一次状态轮询。
+        void channel.ensurePreviewStreamUrl().then((streamUrl) => {
+          if (!disposed.value && channel.cameraOpen.value && !channel.status.value.disconnected) {
+            channel.previewUrl.value = `${streamUrl}?t=${Date.now()}`;
+          }
+        }).catch((error) => {
+          if (!disposed.value) channel.errorMessage.value = `恢复预览失败：${errorText(error)}`;
+        });
+      });
+      if (disposed.value) unlistenConnection();
+      else connectionUnlisten = unlistenConnection;
+
       const unlistenDetections = await listen<BarcodeDetection[]>(
         "camera-detections",
         (event) => {
@@ -639,8 +715,10 @@ export function useWorkbench(snapshot?: InitialSnapshot) {
     if (statusTimer !== undefined) window.clearInterval(statusTimer);
     if (clockTimer !== undefined) window.clearInterval(clockTimer);
     previewUnlisten?.();
+    connectionUnlisten?.();
     detectionsUnlisten?.();
     previewUnlisten = null;
+    connectionUnlisten = null;
     detectionsUnlisten = null;
   });
 

@@ -352,7 +352,7 @@ fn run_stream(
         move || interrupt.load(Ordering::Relaxed),
         options,
     )
-    .map_err(|error| format!("连接 {url} 失败：{error}"))?;
+    .map_err(|error| format!("连接 {} 失败：{error}", mask_credentials(url)))?;
 
     let (video_index, parameters) = {
         let stream = input
@@ -551,6 +551,28 @@ mod tests {
         assert_eq!(
             mask_credentials("rtsp://10.0.0.2:554/live"),
             "rtsp://10.0.0.2:554/live"
+        );
+    }
+
+    #[test]
+    fn masks_query_values_and_password_together() {
+        assert_eq!(
+            mask_credentials("https://host/live/index.m3u8?token=abc123&sign=deadbeef"),
+            "https://host/live/index.m3u8?token=***&sign=***"
+        );
+        assert_eq!(
+            mask_credentials("http://host/live.flv?token=abc123"),
+            "http://host/live.flv?token=***"
+        );
+        // userinfo 密码与查询串取值同时遮蔽，路径与参数名保留。
+        assert_eq!(
+            mask_credentials("https://user:pass@host/live?token=abc123"),
+            "https://user:***@host/live?token=***"
+        );
+        // 无取值的查询参数原样保留。
+        assert_eq!(
+            mask_credentials("https://host/live?preview"),
+            "https://host/live?preview"
         );
     }
 

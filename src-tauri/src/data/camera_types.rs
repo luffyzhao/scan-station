@@ -87,25 +87,45 @@ const STREAM_SCHEMES: &[&str] = &[
     "rtsp", "rtsps", "rtmp", "rtmps", "rtmpe", "rtmpt", "rtmpte", "rtmpts", "http", "https",
 ];
 
-/// 隐藏 `rtsp://user:pass@host` 里的密码，避免出现在日志和界面状态里。
+/// 隐藏 `rtsp://user:pass@host` 里的密码与 http(s) 查询串里的取值（常见 token/sign 参数），
+/// 避免出现在日志和界面状态里。
 pub(super) fn mask_credentials(url: &str) -> String {
     let Some(scheme_end) = url.find("://") else {
-        return url.to_string();
+        return mask_query_values(url);
     };
     let rest = &url[scheme_end + 3..];
-    let Some(at) = rest.find('@') else {
+    let masked = match rest.find('@') {
+        Some(at) => {
+            let authority = &rest[..at];
+            match authority.find(':') {
+                Some(colon) => format!(
+                    "{}{}:***@{}",
+                    &url[..scheme_end + 3],
+                    &authority[..colon],
+                    &rest[at + 1..]
+                ),
+                None => url.to_string(),
+            }
+        }
+        None => url.to_string(),
+    };
+    mask_query_values(&masked)
+}
+
+/// 查询串取值一律替换为 `***`：参数名保留便于排查，token/sign/key 等敏感值不外泄。
+fn mask_query_values(url: &str) -> String {
+    let Some(question) = url.find('?') else {
         return url.to_string();
     };
-    let authority = &rest[..at];
-    let Some(colon) = authority.find(':') else {
-        return url.to_string();
-    };
-    format!(
-        "{}{}:***@{}",
-        &url[..scheme_end + 3],
-        &authority[..colon],
-        &rest[at + 1..]
-    )
+    let (base, query) = url.split_at(question);
+    let masked: Vec<String> = query[1..]
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((key, _)) => format!("{key}=***"),
+            None => pair.to_string(),
+        })
+        .collect();
+    format!("{base}?{}", masked.join("&"))
 }
 
 #[derive(Debug, Clone, Deserialize)]

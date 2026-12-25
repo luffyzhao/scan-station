@@ -4,6 +4,7 @@ import type { SourceDraft } from "../types";
 import {
   errorText,
   isRtspUrl,
+  isRtspsUrl,
   validStreamUrl,
   validateSourceDraft,
   type WorkbenchContext,
@@ -60,6 +61,14 @@ const selectedDevice = computed(() =>
 const formats = computed(() => selectedDevice.value?.formats ?? []);
 const rtspValid = computed(() => validStreamUrl(draft.value.rtspUrl));
 const showTransport = computed(() => isRtspUrl(draft.value.rtspUrl));
+const rtspsOnly = computed(() => isRtspsUrl(draft.value.rtspUrl));
+// RTSPS 只有 TCP 形态：切到 rtsps 地址时把已选的 UDP 选项回正。
+watch(
+  () => draft.value.rtspUrl,
+  (url) => {
+    if (isRtspsUrl(url)) draft.value.rtspTransport = "tcp";
+  },
+);
 
 function onDeviceChange() {
   draft.value.formatIndex = -1;
@@ -165,9 +174,10 @@ async function apply() {
             <label for="mrsm-transport">RTSP 传输</label>
             <select id="mrsm-transport" v-model="draft.rtspTransport">
               <option value="tcp">TCP（兼容性最好）</option>
-              <option value="udp">UDP（低延迟，丢包会花屏）</option>
-              <option value="udp_multicast">UDP 组播（一对多）</option>
+              <option value="udp" :disabled="rtspsOnly">UDP（低延迟，丢包会花屏）</option>
+              <option value="udp_multicast" :disabled="rtspsOnly">UDP 组播（一对多）</option>
             </select>
+            <p v-if="rtspsOnly" class="ui-field-help">RTSPS 为 TLS 加密连接，仅支持 TCP 传输</p>
           </div>
           <div class="ui-field">
             <label for="mrsm-rfps">录制帧率基准</label>

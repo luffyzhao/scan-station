@@ -63,11 +63,21 @@ impl StreamProtocol {
     }
 }
 
+/// rtsps 是 TLS over TCP，没有 UDP 形态；前端之外的调用方也可能传错，这里统一兜底。
+fn effective_transport(url: &str, transport: RtspTransport) -> RtspTransport {
+    if url.to_ascii_lowercase().starts_with("rtsps://") {
+        RtspTransport::Tcp
+    } else {
+        transport
+    }
+}
+
 /// 按协议生成 avformat 输入选项；返回 Vec 便于单测，调用方灌入 Dictionary。
 /// 只放各协议真实存在的选项：不认识的选项可能直接导致 avformat_open_input 失败。
 fn input_options(url: &str, transport: RtspTransport) -> Vec<(&'static str, String)> {
     match StreamProtocol::of(url) {
         StreamProtocol::Rtsp => {
+            let transport = effective_transport(url, transport);
             let mut options = vec![
                 ("rtsp_transport", transport.as_ffmpeg_value().to_string()),
                 ("timeout", READ_TIMEOUT_US.to_string()),
@@ -605,6 +615,16 @@ mod tests {
 
         let multicast = input_options("rtsp://h/live", RtspTransport::UdpMulticast);
         assert!(multicast.contains(&("rtsp_transport", "udp_multicast".to_string())));
+    }
+
+    #[test]
+    fn rtsps_always_falls_back_to_tcp() {
+        let udp = input_options("rtsps://h/live", RtspTransport::Udp);
+        assert!(udp.contains(&("rtsp_transport", "tcp".to_string())));
+        assert!(udp.contains(&("rtsp_flags", "prefer_tcp".to_string())));
+
+        let upper = input_options("RTSPS://h/live", RtspTransport::UdpMulticast);
+        assert!(upper.contains(&("rtsp_transport", "tcp".to_string())));
     }
 
     #[test]

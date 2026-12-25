@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import type { SourceDraft } from "../types";
-import { isRtspUrl, validStreamUrl, type WorkbenchContext } from "../composables/useCamera";
+import { isRtspUrl, isRtspsUrl, validStreamUrl, type WorkbenchContext } from "../composables/useCamera";
 import { useDialogFocus } from "../composables/useDialogFocus";
 
 const props = defineProps<{ open: boolean; workbench: WorkbenchContext }>();
@@ -28,6 +28,14 @@ const selectedDevice = computed(() =>
 const formats = computed(() => selectedDevice.value?.formats ?? []);
 const rtspValid = computed(() => validStreamUrl(draft.value.rtspUrl));
 const showTransport = computed(() => isRtspUrl(draft.value.rtspUrl));
+const rtspsOnly = computed(() => isRtspsUrl(draft.value.rtspUrl));
+// RTSPS 只有 TCP 形态：切到 rtsps 地址时把已选的 UDP 选项回正。
+watch(
+  () => draft.value.rtspUrl,
+  (url) => {
+    if (isRtspsUrl(url)) draft.value.rtspTransport = "tcp";
+  },
+);
 
 function onDeviceChange() {
   draft.value.formatIndex = -1;
@@ -116,9 +124,10 @@ async function apply() {
             <label for="msrc-transport">RTSP 传输</label>
             <select id="msrc-transport" v-model="draft.rtspTransport">
               <option value="tcp">TCP（兼容性最好）</option>
-              <option value="udp">UDP（低延迟，丢包会花屏）</option>
-              <option value="udp_multicast">UDP 组播（一对多）</option>
+              <option value="udp" :disabled="rtspsOnly">UDP（低延迟，丢包会花屏）</option>
+              <option value="udp_multicast" :disabled="rtspsOnly">UDP 组播（一对多）</option>
             </select>
+            <p v-if="rtspsOnly" class="ui-field-help">RTSPS 为 TLS 加密连接，仅支持 TCP 传输</p>
           </div>
           <div class="ui-field">
             <label for="msrc-rfps">帧率基准</label>

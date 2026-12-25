@@ -83,6 +83,11 @@ export function isRtspUrl(url: string): boolean {
   return /^rtsps?:\/\//i.test(url.trim());
 }
 
+/** RTSPS 是 TLS over TCP，没有 UDP 形态，用它禁用 UDP 选项。 */
+export function isRtspsUrl(url: string): boolean {
+  return /^rtsps:\/\//i.test(url.trim());
+}
+
 export function normalizeStreamUrl(url: string): string {
   return url.trim().replace(/^([a-z][a-z0-9]*)(:\/\/)/i, (_, scheme: string, sep: string) => scheme.toLowerCase() + sep);
 }

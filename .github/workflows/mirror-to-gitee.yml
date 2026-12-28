@@ -1,0 +1,45 @@
+name: Mirror to Gitee
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["**"]
+  delete:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gitee-mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Mirror all Git refs to Gitee
+        env:
+          GITEE_SSH_PRIVATE_KEY: ${{ secrets.GITEE_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GITEE_SSH_PRIVATE_KEY" ]; then
+            printf '%s\n' 'Set the GITEE_SSH_PRIVATE_KEY repository secret before running this workflow.' >&2
+            exit 1
+          fi
+
+          ssh_dir="$RUNNER_TEMP/gitee-ssh"
+          mkdir -p "$ssh_dir"
+          chmod 700 "$ssh_dir"
+          printf '%s\n' "$GITEE_SSH_PRIVATE_KEY" > "$ssh_dir/id_ed25519"
+          chmod 600 "$ssh_dir/id_ed25519"
+          cat > "$ssh_dir/known_hosts" <<'EOF'
+          gitee.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEKxHSJ7084RmkJ4YdEi5tngynE8aZe2uEoVVsB/OvYN
+          EOF
+          chmod 600 "$ssh_dir/known_hosts"
+
+          export GIT_SSH_COMMAND="ssh -i $ssh_dir/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=$ssh_dir/known_hosts -o StrictHostKeyChecking=yes"
+          mirror_dir="$RUNNER_TEMP/repository.git"
+          git clone --mirror "https://github.com/${GITHUB_REPOSITORY}.git" "$mirror_dir"
+          git --git-dir="$mirror_dir" push --mirror git@gitee.com:luffy-tools/scan-station.git

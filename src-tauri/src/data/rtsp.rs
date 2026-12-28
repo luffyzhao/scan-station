@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 
 /// 首帧超时：连不上、没有视频轨或解不出画面，都要在这段时间内反馈给打开调用。
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
+/// 每次断线后的最大自动重连次数；重新出流会重置计数。
+pub(crate) const MAX_RECONNECT_ATTEMPTS: u32 = 3;
 /// 断线重连的初始退避与上限。
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(8);
@@ -118,7 +120,7 @@ fn input_options(url: &str, transport: RtspTransport) -> Vec<(&'static str, Stri
     }
 }
 
-/// 一条已建立并出流的网络流会话。读取线程常驻，断线自动重连，`shutdown` 立即退出。
+/// 一条已建立并出流的网络流会话。读取线程常驻，断线最多自动重连三次，`shutdown` 立即退出。
 pub struct RtspSession {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -232,7 +234,7 @@ fn reader_loop(
 ) {
     let mut pending_info = Some(info_tx);
     let mut delay = RECONNECT_DELAY;
-    let mut reconnect_sequence = 0u64;
+    let mut reconnect_attempts = 0u32;
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -247,10 +249,11 @@ fn reader_loop(
                 let _ = disconnect_tx.try_send(());
             }
         };
-        if reconnect_sequence > 0 {
-            tracing::info!("实际开始第 {reconnect_sequence} 次网络流重连");
+        if established && reconnect_attempts > 0 {
+            tracing::info!(
+                "实际开始第 {reconnect_attempts}/{MAX_RECONNECT_ATTEMPTS} 次网络流自动重连"
+            );
         }
-        reconnect_sequence = reconnect_sequence.saturating_add(1);
         match run_stream(
             &url,
             transport,
@@ -259,6 +262,7 @@ fn reader_loop(
             &stop,
             &mut pending_info,
             &mut delay,
+            &mut reconnect_attempts,
             FIRST_FRAME_TIMEOUT,
         ) {
             Ok(()) => {
@@ -266,30 +270,64 @@ fn reader_loop(
                     return;
                 }
                 notify_disconnect();
-                tracing::warn!(
-                    "网络流结束，{delay:?} 后进行第 {reconnect_sequence} 次重连"
-                );
+                let attempt = if established {
+                    let Some(attempt) = next_reconnect_attempt(&mut reconnect_attempts) else {
+                        tracing::error!(
+                            "网络流连续 {MAX_RECONNECT_ATTEMPTS} 次自动重连失败，停止读取；请手动重新连接"
+                        );
+                        return;
+                    };
+                    attempt
+                } else {
+                    0
+                };
+                if established {
+                    tracing::warn!(
+                        "网络流结束，{delay:?} 后进行第 {attempt}/{MAX_RECONNECT_ATTEMPTS} 次自动重连"
+                    );
+                } else {
+                    tracing::warn!("网络流结束，{delay:?} 后重试打开");
+                }
             }
             Err(failure) => {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
                 notify_disconnect();
+                let attempt = if established {
+                    let Some(attempt) = next_reconnect_attempt(&mut reconnect_attempts) else {
+                        tracing::error!(
+                            "网络流连续 {MAX_RECONNECT_ATTEMPTS} 次自动重连失败，停止读取；请手动重新连接"
+                        );
+                        return;
+                    };
+                    attempt
+                } else {
+                    0
+                };
                 match failure {
                     StreamFailure::Report(message) => {
                         // 首帧之前的失败要立刻反馈给 open()，否则界面会一直等到超时。
                         if let Some(tx) = pending_info.take() {
                             let _ = tx.send(Err(message.clone()));
                         }
-                        tracing::warn!(
-                            "网络流中断：{message}，{delay:?} 后进行第 {reconnect_sequence} 次重连"
-                        );
+                        if established {
+                            tracing::warn!(
+                                "网络流中断：{message}，{delay:?} 后进行第 {attempt}/{MAX_RECONNECT_ATTEMPTS} 次自动重连"
+                            );
+                        } else {
+                            tracing::warn!("网络流打开失败：{message}，{delay:?} 后重试");
+                        }
                     }
                     StreamFailure::Downgraded(message) => {
                         // 硬解已置否，下一条连接走软解；首帧窗口内不向 open() 报错。
-                        tracing::warn!(
-                            "{message}，{delay:?} 后进行第 {reconnect_sequence} 次软件解码重连"
-                        );
+                        if established {
+                            tracing::warn!(
+                                "{message}，{delay:?} 后进行第 {attempt}/{MAX_RECONNECT_ATTEMPTS} 次软件解码重连"
+                            );
+                        } else {
+                            tracing::warn!("{message}，{delay:?} 后改用软件解码重试打开");
+                        }
                     }
                 }
             }
@@ -304,6 +342,15 @@ fn reader_loop(
 
 fn next_reconnect_delay(current: Duration) -> Duration {
     (current * 2).min(MAX_RECONNECT_DELAY)
+}
+
+/// 返回即将执行的自动重连序号；第三次失败后不再分配下一次。
+fn next_reconnect_attempt(attempts: &mut u32) -> Option<u32> {
+    if *attempts >= MAX_RECONNECT_ATTEMPTS {
+        return None;
+    }
+    *attempts += 1;
+    Some(*attempts)
 }
 
 /// FFmpeg 在 open、find_stream_info 和 read 中轮询此条件。
@@ -517,6 +564,7 @@ fn run_stream(
     stop: &Arc<AtomicBool>,
     info_tx: &mut Option<Sender<Result<StreamInfo, String>>>,
     reconnect_delay: &mut Duration,
+    reconnect_attempts: &mut u32,
     first_frame_timeout: Duration,
 ) -> Result<(), StreamFailure> {
     let interrupt = Arc::clone(stop);
@@ -602,6 +650,7 @@ fn run_stream(
             if !decoded_any {
                 // 每次重新出流都证明连接已恢复，下次断连从 1 秒重新退避。
                 *reconnect_delay = RECONNECT_DELAY;
+                *reconnect_attempts = 0;
                 first_frame_decoded.store(true, Ordering::Relaxed);
             }
             decoded_any = true;
@@ -774,7 +823,7 @@ mod tests {
     }
 
     #[test]
-    fn stalled_attempts_are_interrupted_even_after_three_reconnects() {
+    fn stalled_reconnect_attempts_are_interrupted() {
         use std::io::Read;
         use std::net::TcpListener;
 
@@ -782,7 +831,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
             // 每次接受请求却故意不返回 HTTP 头，直到 FFmpeg 中断并关闭连接。
-            for stream in listener.incoming().take(5) {
+            for stream in listener.incoming().take(MAX_RECONNECT_ATTEMPTS as usize) {
                 let Ok(mut stream) = stream else {
                     return;
                 };
@@ -805,9 +854,10 @@ mod tests {
         let (info_tx, _info_rx) = bounded(1);
         let mut pending_info = Some(info_tx);
         let mut reconnect_delay = MAX_RECONNECT_DELAY;
+        let mut reconnect_attempts = 0;
         let started = Instant::now();
 
-        for _ in 0..5 {
+        for _ in 0..MAX_RECONNECT_ATTEMPTS {
             let result = run_stream(
                 &url,
                 RtspTransport::Tcp,
@@ -816,6 +866,7 @@ mod tests {
                 &stop,
                 &mut pending_info,
                 &mut reconnect_delay,
+                &mut reconnect_attempts,
                 Duration::from_millis(100),
             );
             assert!(result.is_err());
@@ -855,7 +906,21 @@ mod tests {
     }
 
     #[test]
-    fn reconnect_backoff_continues_after_three_attempts() {
+    fn automatic_reconnect_stops_after_three_failures_and_resets_after_recovery() {
+        let mut attempts = 0;
+        assert_eq!(next_reconnect_attempt(&mut attempts), Some(1));
+        assert_eq!(next_reconnect_attempt(&mut attempts), Some(2));
+        assert_eq!(next_reconnect_attempt(&mut attempts), Some(3));
+        assert_eq!(next_reconnect_attempt(&mut attempts), None);
+        assert_eq!(next_reconnect_attempt(&mut attempts), None);
+
+        // run_stream 出首帧时会把 attempts 清零，之后的断线重新拥有三次机会。
+        attempts = 0;
+        assert_eq!(next_reconnect_attempt(&mut attempts), Some(1));
+    }
+
+    #[test]
+    fn reconnect_backoff_caps_at_eight_seconds() {
         let mut delay = RECONNECT_DELAY;
         let mut attempts = Vec::new();
         for _ in 0..6 {

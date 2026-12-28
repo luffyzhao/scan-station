@@ -16,7 +16,7 @@ use crate::data::encoder::{DEFAULT_SEGMENT_DURATION, EncoderConfig};
 use crate::data::frame::SourceFrame;
 use crate::data::model_pool::SharedYoloModel;
 use crate::data::monitor_types::{MonitorRequest, MonitorStatus};
-use crate::data::rtsp::RtspSession;
+use crate::data::rtsp::{MAX_RECONNECT_ATTEMPTS, RtspSession};
 use crate::data::upload::UploadProducer;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use nokhwa::CallbackCamera;
@@ -630,14 +630,27 @@ fn run_worker(
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
-                update_connection(
-                    &app,
-                    &channel_id,
-                    &status,
-                    &preview_hub,
-                    network_source,
-                    true,
-                );
+                if network_source {
+                    // 读取线程只在自动重连耗尽或异常退出时关闭帧通道。
+                    // 即使 disconnected 早已为 true，也要覆盖“正在重连”文案并再次通知前端。
+                    if let Ok(mut current) = status.write() {
+                        current.disconnected = true;
+                        current.last_error = Some(format!(
+                            "连续 {MAX_RECONNECT_ATTEMPTS} 次自动重连均失败，已停止自动重连；请手动重新连接或关闭。"
+                        ));
+                    }
+                    preview_hub.clear_channel(&channel_id);
+                    emit_connection_update(&app, &channel_id, &status);
+                } else {
+                    update_connection(
+                        &app,
+                        &channel_id,
+                        &status,
+                        &preview_hub,
+                        network_source,
+                        true,
+                    );
+                }
                 break;
             }
         }
@@ -706,7 +719,9 @@ fn set_disconnected(status: &SharedStatus, network_source: bool, disconnected: b
     current.disconnected = disconnected;
     current.last_error = disconnected.then(|| {
         if network_source {
-            "网络流连接中断，正在自动重连；也可手动重新连接或关闭。".to_string()
+            format!(
+                "网络流连接中断，正在自动重连（最多 {MAX_RECONNECT_ATTEMPTS} 次）；也可手动重新连接或关闭。"
+            )
         } else {
             format!(
                 "超过 {} 秒未收到摄像头画面，设备可能已断开；请检查连接后重新连接或关闭。",
@@ -733,6 +748,11 @@ fn update_connection(
         // 新 MJPEG 连接不能在恢复事件后先拿到断连前的缓存帧。
         preview_hub.clear_channel(channel_id);
     }
+    emit_connection_update(app, channel_id, status);
+    true
+}
+
+fn emit_connection_update(app: &AppHandle, channel_id: &str, status: &SharedStatus) {
     if let Ok(current) = status.read() {
         let event = CameraConnectionEvent {
             channel_id: channel_id.to_string(),
@@ -743,7 +763,6 @@ fn update_connection(
             tracing::error!("发送摄像头连接状态事件失败：{error}");
         }
     }
-    true
 }
 
 fn set_frame_error(status: &SharedStatus, recording: bool, error: String) {

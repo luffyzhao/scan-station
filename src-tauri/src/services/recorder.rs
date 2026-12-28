@@ -188,7 +188,9 @@ fn finish_active(
         match &outcome {
             Ok(()) => {
                 current.state = CameraState::Capturing;
-                current.last_error = None;
+                if !current.disconnected {
+                    current.last_error = None;
+                }
             }
             Err(error) => current.set_error(error.clone()),
         }

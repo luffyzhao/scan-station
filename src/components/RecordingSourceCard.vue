@@ -24,6 +24,7 @@ const recordDisabled = computed(
   () =>
     camera.busy.value ||
     !camera.cameraOpen.value ||
+    (camera.disconnected.value && !camera.isRecording.value) ||
     camera.status.value.state === "stopping" ||
     (!camera.isRecording.value && camera.status.value.state !== "capturing"),
 );
@@ -34,7 +35,9 @@ const recordText = computed(() => {
 });
 const cameraText = computed(() => {
   if (camera.operation.value === "open") return "正在打开…";
+  if (camera.operation.value === "restart") return "正在重连…";
   if (camera.operation.value === "close") return "正在关闭…";
+  if (camera.disconnected.value) return "连接中断";
   return camera.cameraOpen.value ? "已开启" : "已关闭";
 });
 </script>
@@ -51,6 +54,14 @@ const cameraText = computed(() => {
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M14.5 4h-9a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2Z"/><path d="m16 10 5-3v10l-5-3"/></svg>
         {{ camera.cameraOpen.value ? "正在等待预览画面" : `录制源 ${channelLabel} 未开启` }}
       </span>
+      <div v-if="camera.disconnected.value" class="mrec-disconnected" role="alert">
+        <strong>连接中断</strong>
+        <span>可重新连接或关闭</span>
+        <div>
+          <button type="button" :disabled="camera.busy.value" @click="camera.restartCamera()">{{ camera.operation.value === "restart" ? "重连中…" : "重新连接" }}</button>
+          <button type="button" :disabled="camera.busy.value" @click="camera.closeCamera()">关闭</button>
+        </div>
+      </div>
       <div class="mrec-hover">
         <button class="mrec-hover-btn" type="button" :aria-label="`编辑录制源 ${channelLabel}`" @click="emit('edit')">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
@@ -93,6 +104,13 @@ const cameraText = computed(() => {
 .mrec-preview-meta { position: absolute; bottom: var(--space-2); left: var(--space-2); padding: var(--space-1) var(--space-2); background: var(--color-overlay); color: var(--color-video-muted); font: 500 var(--text-xs)/1.4 var(--font-mono); }
 .mrec-preview-off { position: absolute; inset: 0; display: grid; place-items: center; align-content: center; gap: var(--space-2); color: var(--color-video-muted); font-size: var(--text-xs); pointer-events: none; }
 .mrec-preview-off svg { width: 28px; height: 28px; color: var(--color-primary-bright); }
+.mrec-disconnected { position: absolute; inset: 0; z-index: 3; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-2); padding: var(--space-3); background: hsl(220 30% 8% / 88%); color: var(--color-video-ink); text-align: center; }
+.mrec-disconnected strong { font-size: var(--text-sm); }
+.mrec-disconnected > span { color: var(--color-video-muted); font-size: var(--text-xs); }
+.mrec-disconnected > div { display: flex; gap: var(--space-2); }
+.mrec-disconnected button { min-height: 30px; padding: 0 var(--space-2h); border: 1px solid hsl(0 0% 98% / 24%); background: var(--color-overlay); color: var(--color-video-ink); font-size: var(--text-xs); cursor: pointer; }
+.mrec-disconnected button:first-child { border-color: var(--color-primary-bright); color: var(--color-primary-bright); }
+.mrec-disconnected button:disabled { opacity: .45; cursor: not-allowed; }
 .mrec-hover { position: absolute; top: var(--space-2); right: var(--space-2); left: var(--space-2); z-index: 2; display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-2); opacity: 0; pointer-events: none; transition: opacity 180ms; }
 .mrec-preview:hover .mrec-hover, .mrec-hover:focus-within { opacity: 1; pointer-events: auto; }
 .mrec-hover-btn { justify-self: start; display: inline-flex; align-items: center; gap: var(--space-1); min-height: 30px; padding: 0 var(--space-2); border: var(--border-w) solid hsl(0 0% 98% / 24%); background: var(--color-overlay); color: var(--color-video-ink); font-size: var(--text-xs); font-weight: 600; cursor: pointer; transition: border-color 180ms, background 180ms, color 180ms; }

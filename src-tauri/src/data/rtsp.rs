@@ -20,9 +20,11 @@ use std::time::{Duration, Instant};
 
 /// 首帧超时：连不上、没有视频轨或解不出画面，都要在这段时间内反馈给打开调用。
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
+/// 每次断线后的最大自动重连次数；重新出流会重置计数。
+pub(crate) const MAX_RECONNECT_ATTEMPTS: u32 = 5;
 /// 断线重连的初始退避与上限。
-const RECONNECT_DELAY: Duration = Duration::from_secs(1);
-const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(8);
+const RECONNECT_DELAY: Duration = Duration::from_secs(3);
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 /// 网络选项：给 socket 读写设上限，避免设备掉线后 `av_read_frame` 永久阻塞。
 /// rtsp 用 `timeout`，rtmp/http 用 `rw_timeout`。
 const READ_TIMEOUT_US: &str = "5000000";
@@ -118,7 +120,7 @@ fn input_options(url: &str, transport: RtspTransport) -> Vec<(&'static str, Stri
     }
 }
 
-/// 一条已建立并出流的网络流会话。读取线程常驻，断线自动重连，`shutdown` 立即退出。
+/// 一条已建立并出流的网络流会话。读取线程常驻，断线最多自动重连五次，`shutdown` 立即退出。
 pub struct RtspSession {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -134,6 +136,7 @@ impl RtspSession {
         transport: RtspTransport,
         frame_tx: Sender<SourceFrame>,
         dropped: Arc<AtomicU64>,
+        disconnect_tx: Sender<()>,
     ) -> Result<Self, String> {
         ffmpeg::init().map_err(|error| format!("初始化 FFmpeg 失败：{error}"))?;
 
@@ -151,6 +154,7 @@ impl RtspSession {
                     transport,
                     frame_tx,
                     dropped,
+                    disconnect_tx,
                     reader_stop,
                     info_tx,
                 )
@@ -224,39 +228,106 @@ fn reader_loop(
     transport: RtspTransport,
     frame_tx: Sender<SourceFrame>,
     dropped: Arc<AtomicU64>,
+    disconnect_tx: Sender<()>,
     stop: Arc<AtomicBool>,
     info_tx: Sender<Result<StreamInfo, String>>,
 ) {
     let mut pending_info = Some(info_tx);
     let mut delay = RECONNECT_DELAY;
+    let mut reconnect_attempts = 0u32;
 
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
         }
 
-        match run_stream(&url, transport, &frame_tx, &dropped, &stop, &mut pending_info) {
+        // 只有已经成功出过首帧的会话才上报断连，避免把打开阶段的静默重试
+        // 留成过期事件，在 open 返回后误伤正常画面。
+        let established = pending_info.is_none();
+        let notify_disconnect = || {
+            if established {
+                let _ = disconnect_tx.try_send(());
+            }
+        };
+        if established && reconnect_attempts > 0 {
+            tracing::info!(
+                "实际开始第 {reconnect_attempts}/{MAX_RECONNECT_ATTEMPTS} 次网络流自动重连"
+            );
+        }
+        match run_stream(
+            &url,
+            transport,
+            &frame_tx,
+            &dropped,
+            &stop,
+            &mut pending_info,
+            &mut delay,
+            &mut reconnect_attempts,
+            FIRST_FRAME_TIMEOUT,
+        ) {
             Ok(()) => {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                tracing::warn!("网络流结束，{delay:?} 后重连");
+                notify_disconnect();
+                let attempt = if established {
+                    let Some(attempt) = next_reconnect_attempt(&mut reconnect_attempts) else {
+                        tracing::error!(
+                            "网络流连续 {MAX_RECONNECT_ATTEMPTS} 次自动重连失败，停止读取；请手动重新连接"
+                        );
+                        return;
+                    };
+                    attempt
+                } else {
+                    0
+                };
+                if established {
+                    tracing::warn!(
+                        "网络流结束，{delay:?} 后进行第 {attempt}/{MAX_RECONNECT_ATTEMPTS} 次自动重连"
+                    );
+                } else {
+                    tracing::warn!("网络流结束，{delay:?} 后重试打开");
+                }
             }
             Err(failure) => {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
+                notify_disconnect();
+                let attempt = if established {
+                    let Some(attempt) = next_reconnect_attempt(&mut reconnect_attempts) else {
+                        tracing::error!(
+                            "网络流连续 {MAX_RECONNECT_ATTEMPTS} 次自动重连失败，停止读取；请手动重新连接"
+                        );
+                        return;
+                    };
+                    attempt
+                } else {
+                    0
+                };
                 match failure {
                     StreamFailure::Report(message) => {
                         // 首帧之前的失败要立刻反馈给 open()，否则界面会一直等到超时。
                         if let Some(tx) = pending_info.take() {
                             let _ = tx.send(Err(message.clone()));
                         }
-                        tracing::warn!("网络流中断：{message}，{delay:?} 后重连");
+                        if established {
+                            tracing::warn!(
+                                "网络流中断：{message}，{delay:?} 后进行第 {attempt}/{MAX_RECONNECT_ATTEMPTS} 次自动重连"
+                            );
+                        } else {
+                            tracing::warn!("网络流打开失败：{message}，{delay:?} 后重试");
+                        }
                     }
                     StreamFailure::Downgraded(message) => {
                         // 硬解已置否，下一条连接走软解；首帧窗口内不向 open() 报错。
-                        tracing::warn!("{message}，{delay:?} 后改用软件解码重连");
+                        if established {
+                            tracing::warn!(
+                                "{message}，{delay:?} 后进行第 {attempt}/{MAX_RECONNECT_ATTEMPTS} 次软件解码重连"
+                            );
+                        } else {
+                            tracing::warn!("{message}，{delay:?} 后改用软件解码重试打开");
+                        }
                     }
                 }
             }
@@ -265,8 +336,34 @@ fn reader_loop(
         if !sleep_unless_stopped(delay, &stop) {
             return;
         }
-        delay = (delay * 2).min(MAX_RECONNECT_DELAY);
+        delay = next_reconnect_delay(delay);
     }
+}
+
+fn next_reconnect_delay(current: Duration) -> Duration {
+    (current * 2).min(MAX_RECONNECT_DELAY)
+}
+
+/// 返回即将执行的自动重连序号；达到配置上限后不再分配下一次。
+fn next_reconnect_attempt(attempts: &mut u32) -> Option<u32> {
+    if *attempts >= MAX_RECONNECT_ATTEMPTS {
+        return None;
+    }
+    *attempts += 1;
+    Some(*attempts)
+}
+
+/// FFmpeg 在 open、find_stream_info 和 read 中轮询此条件。
+/// 首帧之前必须有统一硬 deadline；首帧之后由 socket 超时和 Stall 检测接管，
+/// 不能把健康长连接误断为 15 秒一次。
+fn should_interrupt_attempt(
+    stop: &AtomicBool,
+    first_frame_decoded: &AtomicBool,
+    started: Instant,
+    timeout: Duration,
+) -> bool {
+    stop.load(Ordering::Relaxed)
+        || (!first_frame_decoded.load(Ordering::Relaxed) && started.elapsed() >= timeout)
 }
 
 /// 各编码格式的硬解候选，按 NVIDIA → Intel → AMD 顺序探测。
@@ -466,8 +563,14 @@ fn run_stream(
     dropped: &Arc<AtomicU64>,
     stop: &Arc<AtomicBool>,
     info_tx: &mut Option<Sender<Result<StreamInfo, String>>>,
+    reconnect_delay: &mut Duration,
+    reconnect_attempts: &mut u32,
+    first_frame_timeout: Duration,
 ) -> Result<(), StreamFailure> {
     let interrupt = Arc::clone(stop);
+    let first_frame_decoded = Arc::new(AtomicBool::new(false));
+    let interrupt_first_frame = Arc::clone(&first_frame_decoded);
+    let attempt_started = Instant::now();
     let mut options = Dictionary::new();
     for (key, value) in input_options(url, transport) {
         options.set(key, &value);
@@ -475,7 +578,14 @@ fn run_stream(
 
     let mut input = format::input_with_interrupt_and_dictionary(
         url,
-        move || interrupt.load(Ordering::Relaxed),
+        move || {
+            should_interrupt_attempt(
+                &interrupt,
+                &interrupt_first_frame,
+                attempt_started,
+                first_frame_timeout,
+            )
+        },
         options,
     )
     .map_err(|error| StreamFailure::Report(connect_error_message(url, transport, error)))?;
@@ -537,6 +647,12 @@ fn run_stream(
         }
 
         while decoder.video.receive_frame(&mut decoded).is_ok() {
+            if !decoded_any {
+                // 每次重新出流都证明连接已恢复，下次断连重新使用初始退避。
+                *reconnect_delay = RECONNECT_DELAY;
+                *reconnect_attempts = 0;
+                first_frame_decoded.store(true, Ordering::Relaxed);
+            }
             decoded_any = true;
             // 硬解帧驻留显存，先下载到系统内存再交给 swscale。
             let mut downloaded = frame::Video::empty();
@@ -704,6 +820,124 @@ mod tests {
         assert!(!vendor_supported("hevc_cuvid", &intel_only));
         assert!(vendor_supported("hevc_qsv", &intel_only));
         assert!(!vendor_supported("hevc_amf", &intel_only));
+    }
+
+    #[test]
+    fn stalled_reconnect_attempts_are_interrupted() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            // 每次接受请求却故意不返回 HTTP 头，直到 FFmpeg 中断并关闭连接。
+            for stream in listener.incoming().take(MAX_RECONNECT_ATTEMPTS as usize) {
+                let Ok(mut stream) = stream else {
+                    return;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buffer = [0u8; 1024];
+                loop {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            }
+        });
+
+        ffmpeg::init().unwrap();
+        let url = format!("http://{address}/stalled");
+        let (frame_tx, _frame_rx) = bounded::<SourceFrame>(4);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (info_tx, _info_rx) = bounded(1);
+        let mut pending_info = Some(info_tx);
+        let mut reconnect_delay = MAX_RECONNECT_DELAY;
+        let mut reconnect_attempts = 0;
+        let started = Instant::now();
+
+        for _ in 0..MAX_RECONNECT_ATTEMPTS {
+            let result = run_stream(
+                &url,
+                RtspTransport::Tcp,
+                &frame_tx,
+                &dropped,
+                &stop,
+                &mut pending_info,
+                &mut reconnect_delay,
+                &mut reconnect_attempts,
+                Duration::from_millis(100),
+            );
+            assert!(result.is_err());
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn attempt_watchdog_only_applies_before_first_frame() {
+        let stop = AtomicBool::new(false);
+        let first_frame = AtomicBool::new(false);
+        let started = Instant::now() - FIRST_FRAME_TIMEOUT;
+        assert!(should_interrupt_attempt(
+            &stop,
+            &first_frame,
+            started,
+            FIRST_FRAME_TIMEOUT
+        ));
+
+        // 健康长连接出帧后，不会因为同一个 deadline 被周期性打断。
+        first_frame.store(true, Ordering::Relaxed);
+        assert!(!should_interrupt_attempt(
+            &stop,
+            &first_frame,
+            started,
+            FIRST_FRAME_TIMEOUT
+        ));
+
+        stop.store(true, Ordering::Relaxed);
+        assert!(should_interrupt_attempt(
+            &stop,
+            &first_frame,
+            Instant::now(),
+            FIRST_FRAME_TIMEOUT
+        ));
+    }
+
+    #[test]
+    fn automatic_reconnect_stops_at_configured_limit_and_resets_after_recovery() {
+        let mut attempts = 0;
+        for expected in 1..=MAX_RECONNECT_ATTEMPTS {
+            assert_eq!(next_reconnect_attempt(&mut attempts), Some(expected));
+        }
+        assert_eq!(next_reconnect_attempt(&mut attempts), None);
+        assert_eq!(next_reconnect_attempt(&mut attempts), None);
+
+        // run_stream 出首帧时会把 attempts 清零，之后的断线重新拥有完整重连额度。
+        attempts = 0;
+        assert_eq!(next_reconnect_attempt(&mut attempts), Some(1));
+    }
+
+    #[test]
+    fn reconnect_backoff_uses_configured_delays() {
+        let mut delay = RECONNECT_DELAY;
+        let mut delays = Vec::new();
+        for _ in 0..=MAX_RECONNECT_ATTEMPTS {
+            delays.push(delay);
+            delay = next_reconnect_delay(delay);
+        }
+        assert_eq!(
+            delays,
+            vec![3, 6, 12, 24, 30, 30]
+                .into_iter()
+                .map(Duration::from_secs)
+                .collect::<Vec<_>>()
+        );
+
+        // 与 run_stream 恢复首帧的处理一致：下次断连重新从 3 秒起步。
+        delay = RECONNECT_DELAY;
+        assert_eq!(next_reconnect_delay(delay), Duration::from_secs(6));
     }
 
     #[test]

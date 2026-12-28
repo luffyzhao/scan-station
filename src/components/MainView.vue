@@ -23,9 +23,10 @@ watchEffect(() => {
   if (!sessionStatus) return;
   const recorders = workbench.recorders.value;
   const active = recorders.filter((camera) => camera.isRecording.value);
+  const disconnected = recorders.filter((camera) => camera.disconnected.value);
   const opened = recorders.filter((camera) => camera.cameraOpen.value);
   const busy = recorders.some((camera) => camera.busy.value);
-  const hasError = recorders.some((camera) => camera.status.value.state === "error");
+  const hasError = recorders.some((camera) => camera.status.value.state === "error" || camera.disconnected.value);
   sessionStatus.value = {
     bootText: "",
     channels: [
@@ -33,7 +34,7 @@ watchEffect(() => {
         channelId: workbench.a.channelId,
         role: workbench.a.role,
         text: workbench.a.navText.value,
-        cls: workbench.a.busy.value ? "busy" : workbench.a.status.value.state,
+        cls: workbench.a.busy.value ? "busy" : workbench.a.disconnected.value ? "error" : workbench.a.status.value.state,
         recording: false,
         clock: "",
       },
@@ -42,7 +43,9 @@ watchEffect(() => {
         role: "recorder",
         text: busy
           ? "录制源处理中…"
-          : active.length
+          : disconnected.length
+            ? `${disconnected.length} 路连接中断`
+            : active.length
             ? `${active.length} 路录制中`
             : opened.length
               ? `${opened.length} 路已开启`
@@ -61,12 +64,12 @@ const dismissedAlertKey = ref("");
 const alertCandidate = computed(() => {
   const recorderAlerts = workbench.recorders.value.flatMap((camera) => [
     [`${camera.channelId}-operation`, camera.errorMessage.value],
-    [`${camera.channelId}-device`, camera.status.value.lastError ?? ""],
+    [`${camera.channelId}-device`, camera.disconnected.value ? "" : (camera.status.value.lastError ?? "")],
   ] as const);
   const candidates = [
     ["ui", workbench.uiError.value],
     ["a-operation", workbench.a.errorMessage.value],
-    ["a-device", workbench.a.status.value.lastError ?? ""],
+    ["a-device", workbench.a.disconnected.value ? "" : (workbench.a.status.value.lastError ?? "")],
     ["a-monitor", workbench.a.status.value.monitor.lastError ?? ""],
     ...recorderAlerts,
   ] as const;

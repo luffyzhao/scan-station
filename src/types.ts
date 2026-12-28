@@ -35,6 +35,8 @@ export interface CameraStatus {
   capturedFrames: number;
   encodedFrames: number;
   droppedFrames: number;
+  /** 持续无帧；独立于 state，避免掩盖断连前仍在进行的录制。 */
+  disconnected: boolean;
   outputPath?: string | null;
   recordingStartedAtMs?: number | null;
   lastError?: string | null;
@@ -113,6 +115,12 @@ export interface RecordingResult {
   segmentCount: number;
 }
 
+export interface CameraConnection {
+  channelId: string;
+  disconnected: boolean;
+  lastError?: string | null;
+}
+
 export interface CameraPreview {
   channelId: string;
   width: number;
@@ -161,6 +169,7 @@ export interface InitialSnapshot {
 export type Operation =
   | ""
   | "open"
+  | "restart"
   | "close"
   | "start"
   | "stop"

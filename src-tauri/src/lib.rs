@@ -73,6 +73,7 @@ pub fn run() {
             commands::camera::list_cameras,
             commands::camera::get_preview_stream_url,
             commands::camera::open_camera,
+            commands::camera::restart_camera,
             commands::camera::close_camera,
             commands::camera::add_recorder,
             commands::camera::remove_recorder,

@@ -13,7 +13,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ dismissAlert: []; openSource: [] }>();
 
-const { previewUrl, detections, status, cameraOpen, canOpen, busy, operation, frameText, previewTimestamp } = props.a;
+const { previewUrl, detections, status, cameraOpen, disconnected, canOpen, busy, operation, frameText, previewTimestamp } = props.a;
 const { frameWidth, frameHeight, showScanWindow, monitorRunning, monitorStateText, monitorModeText, lastInferenceText } = props.monitor;
 const uploadSnap = props.upload.upload;
 const MAX_SCAN_WINDOW = 1280;
@@ -65,9 +65,21 @@ function labelAnchor(detection: BarcodeDetection): [number, number] {
         <span>已丢弃<b>{{ status.droppedFrames }}</b></span>
       </div>
 
+      <div v-if="disconnected" class="stage-disconnected" role="alert">
+        <span class="stage-disconnected-icon" aria-hidden="true">!</span>
+        <h2>摄像头连接中断</h2>
+        <p>{{ status.lastError }}</p>
+        <div class="stage-disconnected-actions">
+          <button type="button" :disabled="busy" @click="a.restartCamera()">
+            {{ operation === "restart" ? "正在重连…" : "重新连接" }}
+          </button>
+          <button type="button" :disabled="busy" @click="a.closeCamera()">关闭摄像头</button>
+        </div>
+      </div>
+
       <div v-if="monitorRunning" class="stage-side stage-side-left">
         <div class="stage-chip is-live">
-          <span class="stage-chip-title"><span class="stage-chip-dot" aria-hidden="true"></span>监听中</span>
+          <span class="stage-chip-title"><span class="stage-chip-dot" aria-hidden="true"></span>{{ disconnected ? "断连暂停" : "监听中" }}</span>
           <span class="stage-chip-row">模式 <b>{{ monitorModeText }}</b></span>
           <span class="stage-chip-row">YOLO <b>{{ monitorStats.inferenceFrames }}</b> · ROI <b>{{ monitorStats.roiFrames }}</b> · 跳过 <b>{{ monitorStats.yoloSkipped ?? 0 }}</b></span>
           <span class="stage-chip-row is-dim">触发 {{ triggerText }} · 推理 {{ lastInferenceText }}</span>
@@ -119,10 +131,10 @@ function labelAnchor(detection: BarcodeDetection): [number, number] {
     <div class="stage-transport" role="group" aria-label="监听摄像头操作">
       <button class="stage-tp" :class="{ 'is-on': cameraOpen }" type="button" :disabled="busy || (!cameraOpen && !canOpen)" :aria-pressed="cameraOpen" @click="cameraOpen ? a.closeCamera() : a.openCamera()">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M14.5 4h-9a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2Z"/><path d="m16 10 5-3v10l-5-3"/></svg>
-        <span class="stage-tp-text"><b>摄像头 A</b><i>{{ operation === "open" ? "正在打开…" : operation === "close" ? "正在关闭…" : cameraOpen ? "已开启" : "已关闭" }}</i></span>
+        <span class="stage-tp-text"><b>摄像头 A</b><i>{{ operation === "open" ? "正在打开…" : operation === "restart" ? "正在重连…" : operation === "close" ? "正在关闭…" : disconnected ? "连接中断" : cameraOpen ? "已开启" : "已关闭" }}</i></span>
       </button>
       <span class="stage-tp-divider" aria-hidden="true"></span>
-      <button class="stage-tp" :class="{ 'is-on': monitorRunning }" type="button" :disabled="busy || !cameraOpen" :aria-pressed="monitorRunning" @click="monitorRunning ? monitor.stopMonitoring() : monitor.startMonitoring()">
+      <button class="stage-tp" :class="{ 'is-on': monitorRunning }" type="button" :disabled="busy || !cameraOpen || (disconnected && !monitorRunning)" :aria-pressed="monitorRunning" @click="monitorRunning ? monitor.stopMonitoring() : monitor.startMonitoring()">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2"/><path d="M7 12h10"/></svg>
         <span class="stage-tp-text"><b>监听</b><i>{{ monitorStateText }}</i></span>
       </button>
@@ -141,6 +153,15 @@ function labelAnchor(detection: BarcodeDetection): [number, number] {
 .stage-metrics { left: 50%; transform: translateX(-50%); gap: var(--space-2h); pointer-events: none; }
 .stage-metrics span { display: inline-flex; align-items: baseline; gap: var(--space-1); color: var(--color-video-muted); }
 .stage-metrics b { color: var(--color-video-ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+.stage-disconnected { position: absolute; z-index: 7; top: 50%; left: 50%; transform: translate(-50%, -50%); display: flex; flex-direction: column; align-items: center; width: min(420px, calc(100% - 32px)); padding: var(--space-4); border: 1px solid hsl(0 0% 98% / 20%); background: hsl(220 30% 8% / 94%); color: var(--color-video-ink); text-align: center; box-shadow: 0 16px 48px hsl(220 30% 3% / 45%); }
+.stage-disconnected-icon { display: grid; place-items: center; width: 36px; height: 36px; margin-bottom: var(--space-2); border: 1px solid var(--color-record); color: var(--color-record); font: 600 var(--text-lg)/1 var(--font-mono); }
+.stage-disconnected h2 { font: 600 var(--text-lg)/1.4 var(--font-display); }
+.stage-disconnected p { margin-top: var(--space-2); color: var(--color-video-muted); font-size: var(--text-sm); line-height: 1.6; overflow-wrap: anywhere; }
+.stage-disconnected-actions { display: flex; gap: var(--space-2); margin-top: var(--space-4); }
+.stage-disconnected-actions button { min-height: 36px; padding: 0 var(--space-3); border: 1px solid hsl(0 0% 98% / 24%); background: transparent; color: var(--color-video-ink); font-size: var(--text-xs); font-weight: 600; cursor: pointer; }
+.stage-disconnected-actions button:first-child { border-color: var(--color-primary-bright); background: var(--color-primary-bright); color: var(--color-preview); }
+.stage-disconnected-actions button:hover:not(:disabled) { filter: brightness(1.12); }
+.stage-disconnected-actions button:disabled { opacity: .45; cursor: not-allowed; }
 .stage-source { position: absolute; z-index: 9; top: var(--space-4); right: var(--space-4); display: inline-flex; align-items: center; gap: var(--space-2); min-height: 32px; padding: 0 var(--space-2h); border: var(--border-w) solid hsl(0 0% 98% / 24%); background: var(--color-overlay); color: var(--color-video-ink); font-size: var(--text-xs); font-weight: 600; cursor: pointer; transition: border-color 180ms, background 180ms, color 180ms; }
 .stage-source:hover { border-color: var(--color-primary-bright); background: hsl(220 30% 12% / 92%); color: var(--color-primary-bright); }
 .stage-source:active { background: hsl(220 30% 18% / 92%); }

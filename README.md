@@ -20,7 +20,7 @@ Vue 3 + TypeScript + Tauri 2 多摄像头桌面应用。固定通道 `a` 负责�
 
 每路预览约 5 fps 发布到该 `channelId` 的独立帧槽（本地 `127.0.0.1` 随机端口，`/preview/{channelId}.mjpeg`），前端 `<img>` 直连；缩放与 JPEG 编码在每个客户端自己的推送线程里完成，无人连接时不编码。`camera-preview` 事件携带 `channelId`、尺寸和时间戳。只有 recorder 通道创建常驻 `video-encoder`；只有 monitor 通道向容量为 1 的 YOLO 队列提交采样。检测框由 A 的 `camera-detections` 事件交给前端 SVG 叠加，预览流本身始终是纯画面，MP4 也不写入检测框。
 
-网络流支持 RTSP(S)、RTMP 全家与 HTTP(S)（涵盖 HLS 与 HTTP-FLV），按协议自动选择 avformat 选项；RTSP 传输可选 TCP（默认，兼容性最好）/UDP/UDP 组播，`rtsps://` 强制 TCP。解码优先尝试硬解（cuvid → qsv → amf），候选打不开或运行出错都自动回退软解。读取线程带 interrupt callback 可立即打断，断线按 1→8 秒退避重连。地址中的密码与查询串取值（token 等）在日志和界面状态里都会脱敏。分辨率取自码流，界面上的"录制帧率基准"只决定编码器的帧率参数，录像时间戳使用实际采集时刻。
+网络流支持 RTSP(S)、RTMP 全家与 HTTP(S)（涵盖 HLS 与 HTTP-FLV），按协议自动选择 avformat 选项；RTSP 传输可选 TCP（默认，兼容性最好）/UDP/UDP 组播，`rtsps://` 强制 TCP。解码优先尝试硬解（cuvid → qsv → amf），候选打不开或运行出错都自动回退软解。读取线程带 interrupt callback 可立即打断，断线按 3→30 秒退避最多自动重连五次（重新出流后重置次数与退避），五次均失败则停止自动重连并提示手动操作，日志记录每次实际开始的重连序号；每次重连首帧前有 15 秒 interrupt 看门狗，卡在建连或流信息探测也会中止后继续。地址中的密码与查询串取值（token 等）在日志和界面状态里都会脱敏。分辨率取自码流，界面上的"录制帧率基准"只决定编码器的帧率参数，录像时间戳使用实际采集时刻。网络断连会通过 `camera-connection` 事件立即显示“重新连接 / 关闭”，恢复首帧同时刷新预览；本机摄像头以连续 5 秒无有效帧作为断连兜底，手动重连沿用原信号源参数。
 
 后端位于 `src-tauri/src`：
 
@@ -301,7 +301,7 @@ pnpm tauri build
 | `save_upload_url(url)`   | 校验并回写上传地址到 config.json，热更新 worker；返回脱敏后的配置快照     |
 | `replay_dead_uploads`    | 手动重放死信任务（控制消息发给 upload-worker 串行执行）                 |
 
-事件：`init-progress`（`step/total/label/status/detail`，status 取 `running/done/warn/error`）、`init-finished`、`camera-preview`（`channelId/width/height/capturedAtMs`，图像本体走对应通道的 MJPEG 流）、`camera-detections`（A 的检测框数组）。
+事件：`init-progress`（`step/total/label/status/detail`，status 取 `running/done/warn/error`）、`init-finished`、`camera-preview`（`channelId/width/height/capturedAtMs`，图像本体走对应通道的 MJPEG 流）、`camera-connection`（`channelId/disconnected/lastError`，断连与恢复首帧即时推送）、`camera-detections`（A 的检测框数组）。
 
 ## 验证
 

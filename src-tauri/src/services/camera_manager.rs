@@ -180,6 +180,17 @@ impl CameraManager {
             .operation
             .lock()
             .map_err(|_| format!("通道 {channel_id} 操作锁已损坏"))?;
+        self.open_channel(app, &channel, request)
+    }
+
+    /// 调用方必须持有通道 operation 锁。
+    fn open_channel(
+        &self,
+        app: AppHandle,
+        channel: &ChannelHandle,
+        request: OpenCameraRequest,
+    ) -> Result<CameraStatus, String> {
+        let channel_id = channel.id.as_str();
         if channel
             .session
             .lock()
@@ -221,12 +232,40 @@ impl CameraManager {
         }
     }
 
+    /// 在同一把操作锁内收尾并按原请求重开，WebView 刷新后也不依赖前端保存源配置。
+    pub fn restart(&self, app: AppHandle, channel_id: &str) -> Result<CameraStatus, String> {
+        let channel = self.channel(channel_id)?;
+        let _operation = channel
+            .operation
+            .lock()
+            .map_err(|_| format!("通道 {channel_id} 操作锁已损坏"))?;
+        let request = channel
+            .session
+            .lock()
+            .map_err(|_| format!("通道 {channel_id} 会话锁已损坏"))?
+            .as_ref()
+            .ok_or_else(|| format!("通道 {channel_id} 没有可重连的会话"))?
+            .request()
+            .clone();
+        if let Err(error) = self.close_channel(&channel) {
+            // Drop 已尽力收尾；继续重开，不能让收尾错误把设备永久留在关闭状态。
+            tracing::warn!("通道 {channel_id} 重连前收尾异常：{error}");
+        }
+        self.open_channel(app, &channel, request)
+    }
+
     pub fn close(&self, channel_id: &str) -> Result<(), String> {
         let channel = self.channel(channel_id)?;
         let _operation = channel
             .operation
             .lock()
             .map_err(|_| format!("通道 {channel_id} 操作锁已损坏"))?;
+        self.close_channel(&channel)
+    }
+
+    /// 调用方必须持有通道 operation 锁。
+    fn close_channel(&self, channel: &ChannelHandle) -> Result<(), String> {
+        let channel_id = channel.id.as_str();
         let session = channel
             .session
             .lock()

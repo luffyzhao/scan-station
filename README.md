@@ -276,6 +276,32 @@ pnpm tauri build
 - `models/sherpa-onnx-vits-zh-ll/` → 安装目录下的同名模型目录，供默认中文播报使用
 - `.vendor/ffmpeg/bin` 下 7 个运行库 DLL → 与 exe 同级；`build.rs` 对它们加 `/DELAYLOAD`，进程启动时不做解析，首次调用才加载
 
+## GitHub 标签发布
+
+`.github/workflows/release.yml` 只在推送 `v*` 标签时运行，不会由普通分支提交或手动按钮触发。Windows 和 Ubuntu 24.04 并行构建，分别上传 MSI、DEB 和 AppImage 到标签对应的 GitHub Release；带连字符的标签（如 `v0.2.0-rc.1`）会标记为预发布。
+
+模型当前不入库，需要先把所需文件打成一个 `.tar.gz` 归档：
+
+```bash
+tar -czf models.tar.gz \
+  models/barcode-yolo-1280.onnx \
+  models/sherpa-onnx-vits-zh-ll
+```
+
+将归档上传到构建环境无需额外认证即可访问的 HTTPS 地址，然后在仓库的 **Settings → Secrets and variables → Actions** 中配置：
+
+- `MODELS_ARCHIVE_URL`：归档的完整 HTTPS 下载地址。
+- `MODELS_ARCHIVE_SHA256`（可选）：归档的 SHA-256，用于校验下载内容。
+
+归档根目录可以是 `models/`，也可以直接包含 `barcode-yolo-1280.onnx` 和 `sherpa-onnx-vits-zh-ll/`。若以后把这两个模型纳入版本控制，工作流会直接使用仓库文件并跳过下载。
+
+发布前先更新 `src-tauri/tauri.conf.json` 中的 `version`，再创建并推送同版本标签：
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
 ## Tauri API
 
 | Command                  | 说明                                                   |

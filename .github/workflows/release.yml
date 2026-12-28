@@ -1,0 +1,146 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Windows
+            os: windows-latest
+          - platform: Linux
+            os: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      # models/ is intentionally not committed. The archive must contain either
+      # models/ at its root or the contents of models/ directly.
+      - name: Restore model assets
+        shell: bash
+        env:
+          MODELS_ARCHIVE_URL: ${{ secrets.MODELS_ARCHIVE_URL }}
+          MODELS_ARCHIVE_SHA256: ${{ secrets.MODELS_ARCHIVE_SHA256 }}
+        run: |
+          set -euo pipefail
+
+          models_ready() {
+            [[ -f models/barcode-yolo-1280.onnx ]] &&
+              [[ -f models/sherpa-onnx-vits-zh-ll/model.onnx ]]
+          }
+
+          if models_ready; then
+            echo "Model assets are already present."
+            exit 0
+          fi
+
+          if [[ -z "$MODELS_ARCHIVE_URL" ]]; then
+            echo "::error title=Missing model assets::Set the MODELS_ARCHIVE_URL repository secret to an HTTPS URL for a models.tar.gz archive. See README.md for the required archive layout."
+            exit 1
+          fi
+
+          download_dir="$RUNNER_TEMP/luffy-model-download"
+          extract_dir="$RUNNER_TEMP/luffy-model-extract"
+          archive="$download_dir/models.tar.gz"
+          mkdir -p "$download_dir" "$extract_dir" models
+
+          curl --proto '=https' --tlsv1.2 --fail --location --retry 3 \
+            "$MODELS_ARCHIVE_URL" --output "$archive"
+
+          if [[ -n "$MODELS_ARCHIVE_SHA256" ]]; then
+            echo "$MODELS_ARCHIVE_SHA256  $archive" | sha256sum --check
+          fi
+
+          tar -xzf "$archive" -C "$extract_dir"
+          if [[ -d "$extract_dir/models" ]]; then
+            cp -a "$extract_dir/models/." models/
+          else
+            cp -a "$extract_dir/." models/
+          fi
+
+          if ! models_ready; then
+            echo "::error title=Invalid model archive::The archive must contain models/barcode-yolo-1280.onnx and models/sherpa-onnx-vits-zh-ll/model.onnx."
+            exit 1
+          fi
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            clang \
+            curl \
+            file \
+            libasound2-dev \
+            libayatana-appindicator3-dev \
+            libclang-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev \
+            pkg-config \
+            xz-utils
+
+      - name: Cache FFmpeg and libclang
+        uses: actions/cache@v4
+        with:
+          path: |
+            .vendor/ffmpeg
+            .vendor/libclang
+          key: ${{ runner.os }}-native-deps-${{ hashFiles('scripts/setup-ffmpeg.sh', 'scripts/setup-ffmpeg.ps1') }}
+
+      - name: Set up FFmpeg on Linux
+        if: runner.os == 'Linux'
+        run: bash scripts/setup-ffmpeg.sh
+
+      - name: Set up FFmpeg and libclang on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File scripts/setup-ffmpeg.ps1
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+          run_install: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build and publish release assets
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: Luffy Workstation ${{ github.ref_name }}
+          releaseBody: Automated build for ${{ github.ref_name }}.
+          releaseDraft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}

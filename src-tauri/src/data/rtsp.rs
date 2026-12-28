@@ -247,6 +247,9 @@ fn reader_loop(
                 let _ = disconnect_tx.try_send(());
             }
         };
+        if reconnect_sequence > 0 {
+            tracing::info!("实际开始第 {reconnect_sequence} 次网络流重连");
+        }
         reconnect_sequence = reconnect_sequence.saturating_add(1);
         match run_stream(
             &url,
@@ -256,6 +259,7 @@ fn reader_loop(
             &stop,
             &mut pending_info,
             &mut delay,
+            FIRST_FRAME_TIMEOUT,
         ) {
             Ok(()) => {
                 if stop.load(Ordering::Relaxed) {
@@ -300,6 +304,19 @@ fn reader_loop(
 
 fn next_reconnect_delay(current: Duration) -> Duration {
     (current * 2).min(MAX_RECONNECT_DELAY)
+}
+
+/// FFmpeg 在 open、find_stream_info 和 read 中轮询此条件。
+/// 首帧之前必须有统一硬 deadline；首帧之后由 socket 超时和 Stall 检测接管，
+/// 不能把健康长连接误断为 15 秒一次。
+fn should_interrupt_attempt(
+    stop: &AtomicBool,
+    first_frame_decoded: &AtomicBool,
+    started: Instant,
+    timeout: Duration,
+) -> bool {
+    stop.load(Ordering::Relaxed)
+        || (!first_frame_decoded.load(Ordering::Relaxed) && started.elapsed() >= timeout)
 }
 
 /// 各编码格式的硬解候选，按 NVIDIA → Intel → AMD 顺序探测。
@@ -500,8 +517,12 @@ fn run_stream(
     stop: &Arc<AtomicBool>,
     info_tx: &mut Option<Sender<Result<StreamInfo, String>>>,
     reconnect_delay: &mut Duration,
+    first_frame_timeout: Duration,
 ) -> Result<(), StreamFailure> {
     let interrupt = Arc::clone(stop);
+    let first_frame_decoded = Arc::new(AtomicBool::new(false));
+    let interrupt_first_frame = Arc::clone(&first_frame_decoded);
+    let attempt_started = Instant::now();
     let mut options = Dictionary::new();
     for (key, value) in input_options(url, transport) {
         options.set(key, &value);
@@ -509,7 +530,14 @@ fn run_stream(
 
     let mut input = format::input_with_interrupt_and_dictionary(
         url,
-        move || interrupt.load(Ordering::Relaxed),
+        move || {
+            should_interrupt_attempt(
+                &interrupt,
+                &interrupt_first_frame,
+                attempt_started,
+                first_frame_timeout,
+            )
+        },
         options,
     )
     .map_err(|error| StreamFailure::Report(connect_error_message(url, transport, error)))?;
@@ -574,6 +602,7 @@ fn run_stream(
             if !decoded_any {
                 // 每次重新出流都证明连接已恢复，下次断连从 1 秒重新退避。
                 *reconnect_delay = RECONNECT_DELAY;
+                first_frame_decoded.store(true, Ordering::Relaxed);
             }
             decoded_any = true;
             // 硬解帧驻留显存，先下载到系统内存再交给 swscale。
@@ -742,6 +771,87 @@ mod tests {
         assert!(!vendor_supported("hevc_cuvid", &intel_only));
         assert!(vendor_supported("hevc_qsv", &intel_only));
         assert!(!vendor_supported("hevc_amf", &intel_only));
+    }
+
+    #[test]
+    fn stalled_attempts_are_interrupted_even_after_three_reconnects() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            // 每次接受请求却故意不返回 HTTP 头，直到 FFmpeg 中断并关闭连接。
+            for stream in listener.incoming().take(5) {
+                let Ok(mut stream) = stream else {
+                    return;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buffer = [0u8; 1024];
+                loop {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            }
+        });
+
+        ffmpeg::init().unwrap();
+        let url = format!("http://{address}/stalled");
+        let (frame_tx, _frame_rx) = bounded::<SourceFrame>(4);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (info_tx, _info_rx) = bounded(1);
+        let mut pending_info = Some(info_tx);
+        let mut reconnect_delay = MAX_RECONNECT_DELAY;
+        let started = Instant::now();
+
+        for _ in 0..5 {
+            let result = run_stream(
+                &url,
+                RtspTransport::Tcp,
+                &frame_tx,
+                &dropped,
+                &stop,
+                &mut pending_info,
+                &mut reconnect_delay,
+                Duration::from_millis(100),
+            );
+            assert!(result.is_err());
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn attempt_watchdog_only_applies_before_first_frame() {
+        let stop = AtomicBool::new(false);
+        let first_frame = AtomicBool::new(false);
+        let started = Instant::now() - FIRST_FRAME_TIMEOUT;
+        assert!(should_interrupt_attempt(
+            &stop,
+            &first_frame,
+            started,
+            FIRST_FRAME_TIMEOUT
+        ));
+
+        // 健康长连接出帧后，不会因为同一个 deadline 被周期性打断。
+        first_frame.store(true, Ordering::Relaxed);
+        assert!(!should_interrupt_attempt(
+            &stop,
+            &first_frame,
+            started,
+            FIRST_FRAME_TIMEOUT
+        ));
+
+        stop.store(true, Ordering::Relaxed);
+        assert!(should_interrupt_attempt(
+            &stop,
+            &first_frame,
+            Instant::now(),
+            FIRST_FRAME_TIMEOUT
+        ));
     }
 
     #[test]

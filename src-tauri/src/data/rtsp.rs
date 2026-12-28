@@ -21,10 +21,10 @@ use std::time::{Duration, Instant};
 /// 首帧超时：连不上、没有视频轨或解不出画面，都要在这段时间内反馈给打开调用。
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 /// 每次断线后的最大自动重连次数；重新出流会重置计数。
-pub(crate) const MAX_RECONNECT_ATTEMPTS: u32 = 3;
+pub(crate) const MAX_RECONNECT_ATTEMPTS: u32 = 5;
 /// 断线重连的初始退避与上限。
-const RECONNECT_DELAY: Duration = Duration::from_secs(1);
-const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(8);
+const RECONNECT_DELAY: Duration = Duration::from_secs(3);
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 /// 网络选项：给 socket 读写设上限，避免设备掉线后 `av_read_frame` 永久阻塞。
 /// rtsp 用 `timeout`，rtmp/http 用 `rw_timeout`。
 const READ_TIMEOUT_US: &str = "5000000";
@@ -120,7 +120,7 @@ fn input_options(url: &str, transport: RtspTransport) -> Vec<(&'static str, Stri
     }
 }
 
-/// 一条已建立并出流的网络流会话。读取线程常驻，断线最多自动重连三次，`shutdown` 立即退出。
+/// 一条已建立并出流的网络流会话。读取线程常驻，断线最多自动重连五次，`shutdown` 立即退出。
 pub struct RtspSession {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -344,7 +344,7 @@ fn next_reconnect_delay(current: Duration) -> Duration {
     (current * 2).min(MAX_RECONNECT_DELAY)
 }
 
-/// 返回即将执行的自动重连序号；第三次失败后不再分配下一次。
+/// 返回即将执行的自动重连序号；达到配置上限后不再分配下一次。
 fn next_reconnect_attempt(attempts: &mut u32) -> Option<u32> {
     if *attempts >= MAX_RECONNECT_ATTEMPTS {
         return None;
@@ -648,7 +648,7 @@ fn run_stream(
 
         while decoder.video.receive_frame(&mut decoded).is_ok() {
             if !decoded_any {
-                // 每次重新出流都证明连接已恢复，下次断连从 1 秒重新退避。
+                // 每次重新出流都证明连接已恢复，下次断连重新使用初始退避。
                 *reconnect_delay = RECONNECT_DELAY;
                 *reconnect_attempts = 0;
                 first_frame_decoded.store(true, Ordering::Relaxed);
@@ -906,38 +906,38 @@ mod tests {
     }
 
     #[test]
-    fn automatic_reconnect_stops_after_three_failures_and_resets_after_recovery() {
+    fn automatic_reconnect_stops_at_configured_limit_and_resets_after_recovery() {
         let mut attempts = 0;
-        assert_eq!(next_reconnect_attempt(&mut attempts), Some(1));
-        assert_eq!(next_reconnect_attempt(&mut attempts), Some(2));
-        assert_eq!(next_reconnect_attempt(&mut attempts), Some(3));
+        for expected in 1..=MAX_RECONNECT_ATTEMPTS {
+            assert_eq!(next_reconnect_attempt(&mut attempts), Some(expected));
+        }
         assert_eq!(next_reconnect_attempt(&mut attempts), None);
         assert_eq!(next_reconnect_attempt(&mut attempts), None);
 
-        // run_stream 出首帧时会把 attempts 清零，之后的断线重新拥有三次机会。
+        // run_stream 出首帧时会把 attempts 清零，之后的断线重新拥有完整重连额度。
         attempts = 0;
         assert_eq!(next_reconnect_attempt(&mut attempts), Some(1));
     }
 
     #[test]
-    fn reconnect_backoff_caps_at_eight_seconds() {
+    fn reconnect_backoff_uses_configured_delays() {
         let mut delay = RECONNECT_DELAY;
-        let mut attempts = Vec::new();
-        for _ in 0..6 {
-            attempts.push(delay);
+        let mut delays = Vec::new();
+        for _ in 0..=MAX_RECONNECT_ATTEMPTS {
+            delays.push(delay);
             delay = next_reconnect_delay(delay);
         }
         assert_eq!(
-            attempts,
-            vec![1, 2, 4, 8, 8, 8]
+            delays,
+            vec![3, 6, 12, 24, 30, 30]
                 .into_iter()
                 .map(Duration::from_secs)
                 .collect::<Vec<_>>()
         );
 
-        // 与 run_stream 恢复首帧的处理一致：下次断连重新从 1 秒起步。
+        // 与 run_stream 恢复首帧的处理一致：下次断连重新从 3 秒起步。
         delay = RECONNECT_DELAY;
-        assert_eq!(next_reconnect_delay(delay), Duration::from_secs(2));
+        assert_eq!(next_reconnect_delay(delay), Duration::from_secs(6));
     }
 
     #[test]

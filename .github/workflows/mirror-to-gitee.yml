@@ -41,5 +41,5 @@ jobs:
 
           export GIT_SSH_COMMAND="ssh -i $ssh_dir/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=$ssh_dir/known_hosts -o StrictHostKeyChecking=yes"
           mirror_dir="$RUNNER_TEMP/repository.git"
-          git clone --mirror "https://github.com/${GITHUB_REPOSITORY}.git" "$mirror_dir"
+          git clone --mirror "git@gitee.com:${GITHUB_REPOSITORY}.git" "$mirror_dir"
           git --git-dir="$mirror_dir" push --mirror git@gitee.com:luffy-tools/scan-station.git

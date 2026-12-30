@@ -1071,10 +1071,27 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
-            stream
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut content_length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some(value) = line
+                    .to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                {
+                    content_length = value.trim().parse::<usize>().unwrap();
+                }
+            }
+            // Windows 上未读完整请求就关闭 socket 可能产生 RST，让客户端丢失 429 响应。
+            let mut body = vec![0u8; content_length];
+            reader.read_exact(&mut body).unwrap();
+            reader
+                .get_mut()
                 .write_all(
                     b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 )
@@ -1087,7 +1104,11 @@ mod tests {
             "x",
         );
         match outcome {
-            PostOutcome::Retryable { retry_after_ms, .. } => {
+            PostOutcome::Retryable {
+                reason,
+                retry_after_ms,
+            } => {
+                assert_eq!(reason, "HTTP 429 限流");
                 assert_eq!(retry_after_ms, Some(7000));
             }
             _ => panic!("429 应判为可重试"),

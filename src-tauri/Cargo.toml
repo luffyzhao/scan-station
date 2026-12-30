@@ -1,8 +1,8 @@
 [package]
-name = "luffy-workstation"
-version = "0.1.0"
-description = "A Tauri App"
-authors = ["you"]
+name = "scan-station"
+version = "0.2.3"
+description = "A camera workbench built with Tauri 2 + Vue 3: preview / MP4 recording + YOLO localization + zedbar 1D barcode monitoring, with tracking decoupled from decoding."
+authors = ["luffyzhao@vip.126.com"]
 edition = "2024"
 license = "MIT"
 

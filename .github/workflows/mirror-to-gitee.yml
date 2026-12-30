@@ -1,10 +1,8 @@
 name: Mirror to Gitee
 
 on:
-  push:
-    branches: ["**"]
-    tags: ["**"]
-  delete:
+  pull_request:
+    types: [closed]
   workflow_dispatch:
 
 permissions:
@@ -16,6 +14,7 @@ concurrency:
 
 jobs:
   mirror:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

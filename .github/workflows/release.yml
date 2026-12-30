@@ -25,6 +25,12 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Cache models
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: ${{ runner.os }}-models-v1
+
       # models/ is intentionally not committed. The archive must contain either
       # models/ at its root or the contents of models/ directly.
       - name: Restore model assets
@@ -50,8 +56,12 @@ jobs:
             exit 1
           fi
 
-          download_dir="$RUNNER_TEMP/luffy-model-download"
-          extract_dir="$RUNNER_TEMP/luffy-model-extract"
+          runner_temp="$RUNNER_TEMP"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            runner_temp="$(cygpath -u "$RUNNER_TEMP")"
+          fi
+          download_dir="$runner_temp/luffy-model-download"
+          extract_dir="$runner_temp/luffy-model-extract"
           archive="$download_dir/models.tar.gz"
           mkdir -p "$download_dir" "$extract_dir" models
 

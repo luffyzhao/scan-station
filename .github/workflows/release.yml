@@ -62,7 +62,8 @@ jobs:
             echo "$MODELS_ARCHIVE_SHA256  $archive" | sha256sum --check
           fi
 
-          tar -xzf "$archive" -C "$extract_dir"
+          # Git Bash on Windows treats the drive-letter colon as a remote host.
+          tar --force-local -xzf "$archive" -C "$extract_dir"
           if [[ -d "$extract_dir/models" ]]; then
             cp -a "$extract_dir/models/." models/
           else

@@ -2868,39 +2868,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "luffy-workstation"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "chrono",
- "crossbeam-channel",
- "ffmpeg-next",
- "ffmpeg-sys-next",
- "hex",
- "hmac",
- "image",
- "imageproc",
- "ndarray",
- "nokhwa",
- "rodio",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "sherpa-onnx",
- "tauri",
- "tauri-build",
- "tauri-plugin-opener",
- "thiserror 2.0.21",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "ultralytics-inference",
- "ureq 2.12.1",
- "zedbar",
-]
-
-[[package]]
 name = "lzma-rust2"
 version = "0.15.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4385,6 +4352,39 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "scan-station"
+version = "0.2.3"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "crossbeam-channel",
+ "ffmpeg-next",
+ "ffmpeg-sys-next",
+ "hex",
+ "hmac",
+ "image",
+ "imageproc",
+ "ndarray",
+ "nokhwa",
+ "rodio",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sherpa-onnx",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-opener",
+ "thiserror 2.0.21",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "ultralytics-inference",
+ "ureq 2.12.1",
+ "zedbar",
 ]
 
 [[package]]

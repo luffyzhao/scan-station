@@ -21,6 +21,7 @@ dist-ssr
 # Local vendor / toolchain
 /.vendor/
 /.cargo/
+/src-tauri/.cargo/
 
 # Local config & env
 *.local

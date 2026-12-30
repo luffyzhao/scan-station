@@ -50,8 +50,12 @@ jobs:
             exit 1
           fi
 
-          download_dir="$RUNNER_TEMP/luffy-model-download"
-          extract_dir="$RUNNER_TEMP/luffy-model-extract"
+          runner_temp="$RUNNER_TEMP"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            runner_temp="$(cygpath -u "$RUNNER_TEMP")"
+          fi
+          download_dir="$runner_temp/luffy-model-download"
+          extract_dir="$runner_temp/luffy-model-extract"
           archive="$download_dir/models.tar.gz"
           mkdir -p "$download_dir" "$extract_dir" models
 

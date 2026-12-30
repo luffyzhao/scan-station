@@ -64,9 +64,11 @@ jobs:
       - name: Download models
         if: steps.models-cache.outputs.cache-hit != 'true'
         shell: bash
+        env:
+          MODELS_ARCHIVE_URL: ${{ secrets.MODELS_ARCHIVE_URL }}
         run: |
           curl --fail --location --retry 3 \
-            https://github.com/luffyzhao/scan-station/releases/download/models-v1/models.tar.gz \
+            "$MODELS_ARCHIVE_URL" \
             --output models.tar.gz
           tar -xzf models.tar.gz --exclude='*:Zone.Identifier'
           rm models.tar.gz

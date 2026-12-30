@@ -363,9 +363,18 @@ systemctl --user enable --now luffy-workstation.service
 
 This is a user service rather than a system service because cameras and audio devices depend on the user's graphical session.
 
-### GitHub Tag Releases
+### GitHub Releases
 
-[release.yml](./.github/workflows/release.yml) runs only when a `v*` tag is pushed, not for ordinary branch commits or manual dispatch. Windows and Ubuntu 24.04 build in parallel and upload MSI, DEB, and AppImage artifacts to the GitHub Release for that tag. Tags containing a hyphen, such as `v0.2.0-rc.1`, are marked as prereleases.
+[release-please.yml](./.github/workflows/release-please.yml) combines version management and installer builds in one workflow. It can only be triggered manually against `main` from **Actions → Version and Release → Run workflow**. All releases go through release-please; do not edit version numbers or push `v*` tags manually. A manual run uses Conventional Commits to create or update a release PR. After merging that PR, run the workflow manually again to create the tag and GitHub Release, then start parallel Windows and Ubuntu 24.04 builds that upload MSI, DEB, and AppImage artifacts. Version tags containing a hyphen, such as `v0.2.0-rc.1`, are marked as prereleases.
+
+Use `fix:` for patch releases and `feat:` for minor releases. Commits such as `docs:`, `ci:`, and `chore:` normally do not trigger a release by themselves. While the version is below 1.0.0, the configuration limits breaking changes such as `feat!:` to a minor-version bump. To release:
+
+1. Merge feature or fix commits into `main`.
+2. Run the **Version and Release** workflow manually to create or update the release PR.
+3. Review the release PR's version and `CHANGELOG.md`, then merge it.
+4. Run **Version and Release** manually again to create the `vX.Y.Z` tag and Release, then build and upload the installers.
+
+[release-please-config.json](./release-please-config.json) keeps the versions in `package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json` synchronized. [.release-please-manifest.json](./.release-please-manifest.json) records the current released version. Under repository **Settings → Actions → General**, allow GitHub Actions to create and approve pull requests.
 
 Because models are not currently committed, package the required files into a `.tar.gz` archive first:
 
@@ -381,13 +390,6 @@ Upload the archive to an HTTPS URL that the build environment can access without
 - `MODELS_ARCHIVE_SHA256` (optional): SHA-256 digest used to verify the download.
 
 The archive can contain `models/` at its root or directly contain `barcode-yolo-1280.onnx` and `sherpa-onnx-vits-zh-ll/`. If these models are added to version control later, the workflow uses the repository files and skips the download.
-
-Before releasing, update `version` in `src-tauri/tauri.conf.json`, then create and push a matching tag. For example:
-
-```bash
-git tag v0.2.3
-git push origin v0.2.3
-```
 
 Built installers are available from [GitHub Releases](https://github.com/luffyzhao/scan-station/releases).
 

@@ -363,9 +363,18 @@ systemctl --user enable --now luffy-workstation.service
 
 这里使用 user service 而非 system service，因为摄像头与音频设备依赖用户图形会话。
 
-### GitHub 标签发布
+### GitHub Release 发布
 
-[release.yml](./.github/workflows/release.yml) 只在推送 `v*` 标签时运行，不会由普通分支提交或手动按钮触发。Windows 与 Ubuntu 24.04 并行构建，分别上传 MSI、DEB 和 AppImage 到标签对应的 GitHub Release；带连字符的标签（如 `v0.2.0-rc.1`）标记为预发布。
+[release-please.yml](./.github/workflows/release-please.yml) 将版本管理与安装包构建合并在同一工作流中，仅支持在 **Actions → Version and Release → Run workflow** 中针对 `main` 手动触发。后续发版统一走 release-please，不再手动修改版本号或推送 `v*` 标签。手动运行后，release-please 根据 Conventional Commits 创建或更新发版 PR；合并发版 PR 后再次手动运行，才会创建标签和 GitHub Release，并触发 Windows 与 Ubuntu 24.04 并行构建，分别上传 MSI、DEB 和 AppImage。带连字符的版本标签（如 `v0.2.0-rc.1`）会标记为预发布。
+
+日常提交使用 `fix:` 表示补丁版本、`feat:` 表示次版本；`docs:`、`ci:`、`chore:` 等提交通常不单独触发发版。当前版本低于 1.0.0，配置已让 `feat!:` 等破坏性变更只提升次版本。发布操作如下：
+
+1. 将功能或修复提交合并到 `main`。
+2. 手动运行 **Version and Release** 工作流，创建或更新发版 PR。
+3. 检查发版 PR 中的版本号和 `CHANGELOG.md`，然后合并。
+4. 再次手动运行 **Version and Release** 工作流，创建 `vX.Y.Z` 标签与 Release，然后构建并上传安装包。
+
+[release-please-config.json](./release-please-config.json) 负责同步 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 和 `src-tauri/tauri.conf.json` 中的版本；[.release-please-manifest.json](./.release-please-manifest.json) 记录当前已发布版本。仓库需要在 **Settings → Actions → General** 中允许 GitHub Actions 创建和批准拉取请求。
 
 模型当前不入库，需要先把所需文件打成 `.tar.gz` 归档：
 
@@ -381,13 +390,6 @@ tar -czf models.tar.gz \
 - `MODELS_ARCHIVE_SHA256`（可选）：归档的 SHA-256，用于校验下载内容。
 
 归档根目录可以是 `models/`，也可以直接包含 `barcode-yolo-1280.onnx` 和 `sherpa-onnx-vits-zh-ll/`。若以后把这两个模型纳入版本控制，工作流会直接使用仓库文件并跳过下载。
-
-发布前先更新 `src-tauri/tauri.conf.json` 中的 `version`，再创建并推送同版本标签，例如：
-
-```bash
-git tag v0.2.3
-git push origin v0.2.3
-```
 
 已构建的安装包可从 [GitHub Releases](https://github.com/luffyzhao/scan-station/releases) 下载。
 

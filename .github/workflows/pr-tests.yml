@@ -39,14 +39,40 @@ jobs:
         run: pnpm build
 
   rust:
-    name: Rust tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    name: Rust tests (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Windows
+            os: windows-latest
+          - platform: Linux
+            os: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Cache models
+        id: models-cache
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: ${{ runner.os }}-models-v1
+
+      - name: Download models
+        if: steps.models-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          curl --fail --location --retry 3 \
+            https://github.com/luffyzhao/scan-station/releases/download/models-v1/models.tar.gz \
+            --output models.tar.gz
+          tar -xzf models.tar.gz --exclude='*:Zone.Identifier'
+          rm models.tar.gz
+
       - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -73,8 +99,14 @@ jobs:
             .vendor/libclang
           key: ${{ runner.os }}-native-deps-${{ hashFiles('scripts/setup-ffmpeg.sh', 'scripts/setup-ffmpeg.ps1') }}
 
-      - name: Set up FFmpeg
+      - name: Set up FFmpeg on Linux
+        if: runner.os == 'Linux'
         run: bash scripts/setup-ffmpeg.sh
+
+      - name: Set up FFmpeg and libclang on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File scripts/setup-ffmpeg.ps1
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable

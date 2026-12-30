@@ -1,0 +1,123 @@
+name: PR Tests
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-tests-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    name: Frontend typecheck and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+          run_install: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck and build frontend
+        run: pnpm build
+
+  rust:
+    name: Rust tests (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Windows
+            os: windows-latest
+          - platform: Linux
+            os: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Cache models
+        id: models-cache
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: ${{ runner.os }}-models-v1
+
+      - name: Download models
+        if: steps.models-cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          MODELS_ARCHIVE_URL: ${{ secrets.MODELS_ARCHIVE_URL }}
+        run: |
+          curl --fail --location --retry 3 \
+            "$MODELS_ARCHIVE_URL" \
+            --output models.tar.gz
+          tar -xzf models.tar.gz --exclude='*:Zone.Identifier'
+          rm models.tar.gz
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            clang \
+            curl \
+            file \
+            libasound2-dev \
+            libayatana-appindicator3-dev \
+            libclang-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev \
+            pkg-config \
+            xz-utils
+
+      - name: Cache FFmpeg and libclang
+        uses: actions/cache@v4
+        with:
+          path: |
+            .vendor/ffmpeg
+            .vendor/libclang
+          key: ${{ runner.os }}-native-deps-${{ hashFiles('scripts/setup-ffmpeg.sh', 'scripts/setup-ffmpeg.ps1') }}
+
+      - name: Set up FFmpeg on Linux
+        if: runner.os == 'Linux'
+        run: bash scripts/setup-ffmpeg.sh
+
+      - name: Set up FFmpeg and libclang on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File scripts/setup-ffmpeg.ps1
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Run Rust tests
+        working-directory: src-tauri
+        run: cargo test --locked

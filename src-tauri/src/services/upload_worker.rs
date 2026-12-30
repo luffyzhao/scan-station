@@ -755,7 +755,32 @@ fn run(
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
+
+    /// 完整消费请求后再响应；否则 Windows 上关闭带未读数据的 socket 可能产生 RST。
+    fn read_mock_request(reader: &mut BufReader<TcpStream>) -> Vec<String> {
+        let mut request_head = Vec::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+            request_head.push(line.trim_end().to_string());
+        }
+        let length = request_head
+            .iter()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        let mut body_bytes = vec![0u8; length];
+        reader.read_exact(&mut body_bytes).unwrap();
+        request_head.push(String::from_utf8_lossy(&body_bytes).into_owned());
+        request_head
+    }
 
     /// 本地 mock HTTP server：读请求头与 body，回固定响应，最后把请求与结果汇总返回。
     fn mock_server(config: &WorkerConfig, status_line: &'static str, body: &'static str) -> Vec<String> {
@@ -766,26 +791,7 @@ mod tests {
         thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream);
-            let mut request_head = Vec::new();
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line == "\r\n" || line.is_empty() {
-                    break;
-                }
-                request_head.push(line.trim_end().to_string());
-            }
-            let length = request_head
-                .iter()
-                .find_map(|line| {
-                    line.to_ascii_lowercase()
-                        .strip_prefix("content-length: ")
-                        .and_then(|value| value.parse::<usize>().ok())
-                })
-                .unwrap_or(0);
-            let mut body_bytes = vec![0u8; length];
-            reader.read_exact(&mut body_bytes).unwrap();
-            request_head.push(String::from_utf8_lossy(&body_bytes).into_owned());
+            let request_head = read_mock_request(&mut reader);
             let response = format!(
                 "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -861,10 +867,11 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/upload", listener.local_addr().unwrap());
         thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
-            stream
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            read_mock_request(&mut reader);
+            reader
+                .get_mut()
                 .write_all(
                     b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 )
@@ -1071,10 +1078,11 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
-            stream
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            read_mock_request(&mut reader);
+            reader
+                .get_mut()
                 .write_all(
                     b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 )
@@ -1087,7 +1095,11 @@ mod tests {
             "x",
         );
         match outcome {
-            PostOutcome::Retryable { retry_after_ms, .. } => {
+            PostOutcome::Retryable {
+                reason,
+                retry_after_ms,
+            } => {
+                assert_eq!(reason, "HTTP 429 限流");
                 assert_eq!(retry_after_ms, Some(7000));
             }
             _ => panic!("429 应判为可重试"),

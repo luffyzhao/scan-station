@@ -19,7 +19,7 @@
         {
           "path": "src-tauri/Cargo.lock",
           "type": "toml",
-          "jsonpath": "$.package[?(@.name=='scan-station')].version"
+          "jsonpath": "$.package[?(@.name.value=='scan-station')].version"
         }
       ]
     }

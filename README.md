@@ -374,6 +374,23 @@ systemctl --user enable --now luffy-workstation.service
 3. 检查发版 PR 中的版本号和 `CHANGELOG.md`，然后合并。
 4. 再次手动运行 **Version and Release** 工作流，创建 `vX.Y.Z` 标签与 Release，然后构建并上传安装包。
 
+#### `main` 受保护时触发补丁发版
+
+如果没有新的代码修复，但需要触发一个补丁版本（例如从 `0.2.3` 发布 `0.2.4`），不要直接向受保护的 `main` 推送空提交，而是通过 PR 合并：
+
+```bash
+git switch main
+git pull origin main
+
+git switch -c ci/release-0.2.4
+git commit --allow-empty -m "fix: 发布 0.2.4 补丁版本"
+git push -u origin ci/release-0.2.4
+
+gh pr create --base main --fill
+```
+
+检查通过后，在 GitHub 选择 **Create a merge commit** 普通合并。空提交没有文件差异，避免使用 **Squash** 或 **Rebase** 合并，以防提交被丢弃后 release-please 无法识别 `fix:`。合并后按上述步骤手动运行工作流，release-please 会生成或更新 `0.2.4` 发版 PR。
+
 [release-please-config.json](./release-please-config.json) 负责同步 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 和 `src-tauri/tauri.conf.json` 中的版本；[.release-please-manifest.json](./.release-please-manifest.json) 记录当前已发布版本。仓库需要在 **Settings → Actions → General** 中允许 GitHub Actions 创建和批准拉取请求。
 
 模型当前不入库，需要先把所需文件打成 `.tar.gz` 归档：

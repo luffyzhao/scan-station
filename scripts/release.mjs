@@ -230,7 +230,7 @@ try {
     "--head",
     branchName,
     "--title",
-    `chore(release): v${targetVersion}`,
+    `chore(main):release ${targetVersion}`,
     "--body",
     pullRequestBody,
   );

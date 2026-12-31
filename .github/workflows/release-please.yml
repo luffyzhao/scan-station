@@ -20,6 +20,9 @@ jobs:
         id: release
         uses: googleapis/release-please-action@v4
         with:
+          # GITHUB_TOKEN lacks the workflows permission, so creating a release
+          # fails with 403 when the released commits touch .github/workflows/.
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 

@@ -64,6 +64,8 @@ jobs:
 
   rust:
     name: Rust tests (${{ matrix.platform }})
+    needs: changes
+    if: needs.changes.outputs.has_changes == 'true'
     strategy:
       fail-fast: false
       matrix:

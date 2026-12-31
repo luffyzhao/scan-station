@@ -1,6 +1,6 @@
 [package]
 name = "scan-station"
-version = "0.3.0"
+version = "0.4.0"
 description = "A camera workbench built with Tauri 2 + Vue 3: preview / MP4 recording + YOLO localization + zedbar 1D barcode monitoring, with tracking decoupled from decoding."
 authors = ["luffyzhao@vip.126.com"]
 edition = "2024"

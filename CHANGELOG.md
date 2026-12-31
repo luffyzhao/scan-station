@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.1](https://github.com/luffyzhao/scan-station/compare/v0.2.0...v0.2.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* 发布 0.2.1 版本 ([eaab95f](https://github.com/luffyzhao/scan-station/commit/eaab95f84d2b9fc6b97851d57f03f4a9dad5cac5))
+* 发布 0.2.1 版本 ([8ca0dc9](https://github.com/luffyzhao/scan-station/commit/8ca0dc9cd92a69a1902816f1e5a8ee2a05aca958))
+* 发版脚本改用 Release Please 两阶段流程 ([ae26590](https://github.com/luffyzhao/scan-station/commit/ae265903a83b2581fc209120296a2ad2c3b0ebd3))
+* 发版脚本改用 Release Please 两阶段流程 ([2208619](https://github.com/luffyzhao/scan-station/commit/2208619682525f7a33570180f2ecafbe37acd992))
+* 清理模型目录中的 Zone.Identifier 文件 ([49c9e60](https://github.com/luffyzhao/scan-station/commit/49c9e602d15ec908151870ac82fd9ac1ba92ae2d))
+* 清理模型目录中的 Zone.Identifier 文件 ([93798c5](https://github.com/luffyzhao/scan-station/commit/93798c56aa239680585985a7d57e95e25af96bdd))
+
 ## [0.2.0](https://github.com/luffyzhao/scan-station/compare/v0.1.1...v0.2.0) (2026-12-31)
 
 

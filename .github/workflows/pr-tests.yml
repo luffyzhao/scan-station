@@ -17,6 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       has_changes: ${{ steps.diff.outputs.has_changes }}
+      has_rust_changes: ${{ steps.diff.outputs.has_rust_changes }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -33,6 +34,12 @@ jobs:
             echo "has_changes=false" >> "$GITHUB_OUTPUT"
           else
             echo "has_changes=true" >> "$GITHUB_OUTPUT"
+          fi
+
+          if git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- src-tauri/src; then
+            echo "has_rust_changes=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_rust_changes=true" >> "$GITHUB_OUTPUT"
           fi
 
   frontend:
@@ -90,7 +97,7 @@ jobs:
   rust:
     name: Rust tests (${{ matrix.platform }})
     needs: changes
-    if: needs.changes.outputs.has_changes == 'true'
+    if: needs.changes.outputs.has_rust_changes == 'true'
     strategy:
       fail-fast: false
       matrix:

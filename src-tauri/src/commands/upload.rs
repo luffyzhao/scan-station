@@ -44,10 +44,7 @@ pub struct DeviceAuthInfo {
 }
 
 #[tauri::command]
-pub fn get_device_auth_info(
-    app: AppHandle,
-    upload: State<'_, ManagedUpload>,
-) -> DeviceAuthInfo {
+pub fn get_device_auth_info(app: AppHandle, upload: State<'_, ManagedUpload>) -> DeviceAuthInfo {
     let (device_code, code_error) = match device_code(&app) {
         Ok(code) => (code, None),
         Err(error) => (String::new(), Some(error)),

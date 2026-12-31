@@ -19,6 +19,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            data::paths::migrate_legacy_config_dir(&app.handle());
             let logs = services::logging::init(&app.handle())
                 .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
             let log_directory = logs.directory().to_path_buf();

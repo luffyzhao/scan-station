@@ -10,11 +10,11 @@ use std::path::PathBuf;
 /// OBB 调试截图沿四个方向各外扩的原图像素数。
 const DEBUG_OBB_PADDING_PX: f32 = 10.0;
 
-/// 调试图像保存目录：环境变量 WORKSTATION_DEBUG_DIR 指定路径（置空则强制关闭）；
+/// 调试图像保存目录：环境变量 SCAN_STATION_DEBUG_DIR 指定路径（置空则强制关闭）；
 /// 未设置时 debug 构建默认保存到 target/debug-decodes/（不能放 src-tauri 根目录下：
 /// tauri dev 的文件监视器会把每张新图当成代码变更触发重编译），release 构建默认关闭。
 pub(crate) fn debug_dir_from_env() -> Option<PathBuf> {
-    let dir = match std::env::var("WORKSTATION_DEBUG_DIR") {
+    let dir = match std::env::var("SCAN_STATION_DEBUG_DIR") {
         Ok(dir) if dir.is_empty() => return None,
         Ok(dir) => PathBuf::from(dir),
         Err(_) if cfg!(debug_assertions) => PathBuf::from("target/debug-decodes"),

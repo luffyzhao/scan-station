@@ -31,9 +31,9 @@ function onHeaderMousedown(event: MouseEvent) {
 
 <template>
   <header class="nav-bar" data-tauri-drag-region @mousedown="onHeaderMousedown">
-    <div class="nav-brand" aria-label="Luffy Workstation">
+    <div class="nav-brand" aria-label="Scan Station">
       <span class="nav-mark" aria-hidden="true"><span></span><span></span></span>
-      <span class="nav-wordmark">LUFFY <strong>WORKSTATION</strong></span>
+      <span class="nav-wordmark">SCAN <strong>STATION</strong></span>
     </div>
 
     <div class="nav-status" aria-live="polite">

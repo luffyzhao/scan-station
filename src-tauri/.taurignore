@@ -1,3 +1,3 @@
-# 条码识别调试图像（WORKSTATION_DEBUG_DIR 或默认 target/debug-decodes/）：
+# 条码识别调试图像（SCAN_STATION_DEBUG_DIR 或默认 target/debug-decodes/）：
 # 不能让 tauri dev 的文件监视器看到，否则每存一张图就触发一次重编译。
 debug-decodes/

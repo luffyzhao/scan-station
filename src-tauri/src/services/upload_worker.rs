@@ -91,8 +91,8 @@ impl ManagedUpload {
         let stats = Arc::new(UploadStats::default());
         let voice = voice::start(config);
         let worker_config = WorkerConfig::from(config, device_id);
-        let signing_active = !worker_config.device_secret.is_empty()
-            && !worker_config.device_id.is_empty();
+        let signing_active =
+            !worker_config.device_secret.is_empty() && !worker_config.device_id.is_empty();
         let worker = {
             let url = Arc::clone(&url);
             let stats = Arc::clone(&stats);
@@ -783,7 +783,11 @@ mod tests {
     }
 
     /// 本地 mock HTTP server：读请求头与 body，回固定响应，最后把请求与结果汇总返回。
-    fn mock_server(config: &WorkerConfig, status_line: &'static str, body: &'static str) -> Vec<String> {
+    fn mock_server(
+        config: &WorkerConfig,
+        status_line: &'static str,
+        body: &'static str,
+    ) -> Vec<String> {
         use std::sync::mpsc;
         let (tx, rx) = mpsc::channel();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

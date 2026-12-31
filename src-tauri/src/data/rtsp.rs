@@ -797,17 +797,23 @@ mod tests {
             "服务端不支持UDP！"
         );
         // TCP 下同样的错误码保持原文（含地址脱敏）；UDP 下其他错误也不翻译。
-        assert!(connect_error_message(
-            "rtsp://admin:secret@h/live",
-            RtspTransport::Tcp,
-            Error::InvalidData
-        )
-        .starts_with("连接 rtsp://admin:***@h/live 失败："));
-        assert!(connect_error_message("rtsp://h/live", RtspTransport::Udp, Error::Exit)
-            .starts_with("连接 rtsp://h/live 失败："));
+        assert!(
+            connect_error_message(
+                "rtsp://admin:secret@h/live",
+                RtspTransport::Tcp,
+                Error::InvalidData
+            )
+            .starts_with("连接 rtsp://admin:***@h/live 失败：")
+        );
+        assert!(
+            connect_error_message("rtsp://h/live", RtspTransport::Udp, Error::Exit)
+                .starts_with("连接 rtsp://h/live 失败：")
+        );
         // rtsps 强制 TCP，不翻译。
-        assert!(connect_error_message("rtsps://h/live", RtspTransport::Udp, Error::InvalidData)
-            .starts_with("连接 rtsps://h/live 失败："));
+        assert!(
+            connect_error_message("rtsps://h/live", RtspTransport::Udp, Error::InvalidData)
+                .starts_with("连接 rtsps://h/live 失败：")
+        );
     }
 
     #[test]

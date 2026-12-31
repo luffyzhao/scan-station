@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""条码上传 mock 服务端：项目测试时接收 Luffy Workstation 的条码上传。
+"""条码上传 mock 服务端：项目测试时接收 Scan Station 的条码上传。
 
 与 upload_worker 的投递协议对齐：
   接收  POST 任意路径，body 为条码事件 JSON（eventId/text/format/...）
@@ -193,7 +193,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> int:
     global STATE
     parser = argparse.ArgumentParser(
-        description="条码上传 mock 服务端：接收并应答 Workstation 的条码上传。",
+        description="条码上传 mock 服务端：接收并应答 Scan Station 的条码上传。",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--host", default="0.0.0.0", help="监听地址（默认 0.0.0.0）")
@@ -207,7 +207,7 @@ def main() -> int:
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     url = f"http://127.0.0.1:{args.port}/upload"
     print(f"条码上传 mock 已启动：{url}")
-    print("在 Workstation「上传设置」里填入上面的地址即可联调；Ctrl+C 停止。")
+    print("在 Scan Station「上传设置」里填入上面的地址即可联调；Ctrl+C 停止。")
     print("测试钩子：RETRY500* / RETRY429* / FAIL400* / WARN* / BIZERR*")
     try:
         server.serve_forever()

@@ -6,9 +6,39 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager};
 
-const RECORDING_SUFFIX: &str = "LuffyWorkstation/recordings";
+const LEGACY_CONFIG_DIR_NAME: &str = "com.luffy.luffy-workstation";
+const RECORDING_SUFFIX: &str = "ScanStation/recordings";
 
-/// 解析录像根目录。<base>/LuffyWorkstation/recordings。
+/// 首次使用新应用标识时，把旧配置目录整体迁移到同级新目录。
+/// 在日志、配置和 SQLite 初始化前执行；目标已存在时不覆盖任何文件。
+pub fn migrate_legacy_config_dir(app: &AppHandle) {
+    let Ok(config_dir) = app.path().app_config_dir() else {
+        return;
+    };
+    let Some(parent) = config_dir.parent() else {
+        return;
+    };
+    let legacy_dir = parent.join(LEGACY_CONFIG_DIR_NAME);
+    if let Err(error) = migrate_legacy_dir(&legacy_dir, &config_dir) {
+        eprintln!(
+            "旧配置目录迁移失败（保留原目录，下次启动重试）：{} -> {}：{error}",
+            legacy_dir.display(),
+            config_dir.display()
+        );
+    }
+}
+
+fn migrate_legacy_dir(legacy_dir: &Path, config_dir: &Path) -> std::io::Result<()> {
+    if !legacy_dir.is_dir() || config_dir.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = config_dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(legacy_dir, config_dir)
+}
+
+/// 解析录像根目录。<base>/ScanStation/recordings。
 /// 优先用户视频目录，但必须能作为目录基准且可写；否则回退 app_data_dir。
 /// setup 与 bootstrap 共用，保证两处得到同一路径。
 pub fn recording_output_dir(app: &AppHandle) -> PathBuf {
@@ -52,6 +82,44 @@ fn dir_writable(dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_config_dir_moves_without_overwriting_existing_data() {
+        let root =
+            std::env::temp_dir().join(format!("paths-legacy-migration-{}", std::process::id()));
+        let legacy = root.join(LEGACY_CONFIG_DIR_NAME);
+        let current = root.join("com.luffy.scan-station");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("config.json"), "legacy").unwrap();
+        fs::write(legacy.join("uploads.sqlite3"), "database").unwrap();
+
+        migrate_legacy_dir(&legacy, &current).unwrap();
+        assert!(!legacy.exists());
+        assert_eq!(
+            fs::read_to_string(current.join("config.json")).unwrap(),
+            "legacy"
+        );
+        assert_eq!(
+            fs::read_to_string(current.join("uploads.sqlite3")).unwrap(),
+            "database"
+        );
+
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("config.json"), "must-not-overwrite").unwrap();
+        fs::write(current.join("config.json"), "current").unwrap();
+        migrate_legacy_dir(&legacy, &current).unwrap();
+        assert_eq!(
+            fs::read_to_string(current.join("config.json")).unwrap(),
+            "current"
+        );
+        assert_eq!(
+            fs::read_to_string(legacy.join("config.json")).unwrap(),
+            "must-not-overwrite"
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn usable_dir_base_rejects_file_and_accepts_missing_chain() {

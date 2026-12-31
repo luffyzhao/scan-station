@@ -1,12 +1,12 @@
 [Unit]
-Description=Luffy Workstation (视觉检测工作台)
+Description=Scan Station (视觉检测工作台)
 After=graphical-session.target
 
 [Service]
 Type=simple
-# Linux 可执行文件名固定英文 luffy-workstation（tauri.linux.conf.json 的
+# Linux 可执行文件名固定英文 scan-station（tauri.linux.conf.json 的
 # mainBinaryName 覆盖）；deb 安装后位于 /usr/bin，AppImage 场景请改为实际路径。
-ExecStart=/usr/bin/luffy-workstation
+ExecStart=/usr/bin/scan-station
 Restart=on-failure
 RestartSec=3
 # 音频设备、摄像头需要用户会话；不要写成 system service。

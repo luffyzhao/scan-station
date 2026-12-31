@@ -12,7 +12,7 @@ license = "MIT"
 # The `_lib` suffix may seem redundant but it is necessary
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
-name = "luffy_workstation_lib"
+name = "scan_station_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
@@ -76,7 +76,7 @@ opt-level = 3
 
 # 泛型函数的单态化发生在本 crate（调用方），只优化依赖不够。
 # 单独给本 crate 开 O3，验证 decode/resize 的真实成本。
-[profile.dev.package.luffy-workstation]
+[profile.dev.package.scan-station]
 opt-level = 3
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

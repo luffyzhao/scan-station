@@ -1,9 +1,9 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "luffy-workstation",
+  "productName": "scan-station",
   "mainBinaryName": "视觉检测工作台",
   "version": "0.4.0",
-  "identifier": "com.luffy.luffy-workstation",
+  "identifier": "com.luffy.scan-station",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
@@ -14,7 +14,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "视觉检测工作台 · Luffy Workstation",
+        "title": "视觉检测工作台 · Scan Station",
         "width": 1000,
         "height": 770,
         "center": true,

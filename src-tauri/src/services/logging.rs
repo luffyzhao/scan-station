@@ -170,7 +170,7 @@ impl RotatingLogFile {
         loop {
             self.sequence = self.sequence.saturating_add(1);
             let path = self.directory.join(format!(
-                "workstation-{}-{:03}.log",
+                "scan-station-{}-{:03}.log",
                 self.date, self.sequence
             ));
             match OpenOptions::new().write(true).create_new(true).open(&path) {
@@ -266,7 +266,7 @@ mod tests {
     #[test]
     fn writer_rotates_when_size_limit_is_crossed() {
         let directory = std::env::temp_dir().join(format!(
-            "luffy-log-rotation-{}-{}",
+            "scan-station-log-rotation-{}-{}",
             std::process::id(),
             Local::now().timestamp_nanos_opt().unwrap_or_default()
         ));

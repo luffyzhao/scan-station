@@ -1,4 +1,4 @@
-# Luffy Workstation
+# Scan Station
 
 **简体中文** · [English](./README.en.md)
 
@@ -137,7 +137,7 @@ yolo export model=your-barcode-model.pt format=onnx
 录像按通道写入独立目录，每 30 分钟生成一个 fMP4 文件：
 
 ```text
-视频/LuffyWorkstation/recordings/recording-<channelId>-<时间戳>/
+视频/ScanStation/recordings/recording-<channelId>-<时间戳>/
 ├─ segment-0001.mp4
 ├─ segment-0002.mp4
 └─ ...
@@ -290,7 +290,7 @@ export function verify(req, rawBody) {
 
 ## 配置
 
-配置持久化在应用配置目录下的 `config.json`：
+配置持久化在应用配置目录下的 `config.json`。从旧版本升级时，首次启动会把旧配置目录整体迁移到新应用标识目录，包含 `config.json`、`device_id` 和 `uploads.sqlite3`；新目录已存在时不覆盖，已有录像不会移动。
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -322,7 +322,7 @@ export function verify(req, rawBody) {
 
 ## 运行日志
 
-Rust 日志统一使用 `tracing`，同时输出到控制台和文件。文件位于应用日志目录（Windows 通常为 `%APPDATA%/com.luffy.luffy-workstation/logs`），按 `workstation-YYYY-MM-DD-NNN.log` 命名；每天自动切换日期，单文件达到 10 MiB 后递增序号，应用重启也会新建序号，避免多进程追加同一文件。
+Rust 日志统一使用 `tracing`，同时输出到控制台和文件。文件位于应用日志目录（Windows 通常为 `%APPDATA%/com.luffy.scan-station/logs`），按 `scan-station-YYYY-MM-DD-NNN.log` 命名；每天自动切换日期，单文件达到 10 MiB 后递增序号，应用重启也会新建序号，避免多进程追加同一文件。
 
 顶栏「运行日志」抽屉通过 `get_logs(after)` 增量读取当前进程内存缓存，显示毫秒时间、级别、模块和消息；最多缓存 500 条，打开时每秒刷新，关闭时停止轮询。历史文件只落盘，不由前端直接读取。
 
@@ -334,11 +334,11 @@ Rust 日志统一使用 `tracing`，同时输出到控制台和文件。文件�
 pnpm tauri build
 ```
 
-`bundle.targets` 固定为 `msi`。安装界面使用自定义 WiX 模板 `src-tauri/wix/main.wxs`，配 `wix/images/banner.bmp` 和 `dialog.bmp`；语言为 `zh-CN`，可执行文件名为中文「视觉检测工作台.exe」，安装目录固定英文 `Luffy Workstation`，避免路径中的中文引起运行库兼容问题。
+`bundle.targets` 固定为 `msi`。安装界面使用自定义 WiX 模板 `src-tauri/wix/main.wxs`，配 `wix/images/banner.bmp` 和 `dialog.bmp`；语言为 `zh-CN`，可执行文件名为中文「视觉检测工作台.exe」，安装目录固定英文 `Scan Station`，避免路径中的中文引起运行库兼容问题。
 
 安装流程包含「选择附加任务」页：**桌面快捷方式**与**登录后开机自启**（HKCU `Run` 键）由用户勾选，默认全选；静默/被动安装按默认全装，卸载时自动移除。完成页保留启动应用复选框。升级码固定，升级安装不会重复创建条目。
 
-主动完整卸载时提供「卸载选项」页，可分别勾选删除当前用户的资源缓存（`%LOCALAPPDATA%/com.luffy.luffy-workstation`）或用户配置与上传历史（`%APPDATA%/com.luffy.luffy-workstation`），**默认均保留**。录像目录及其他 Windows 用户的数据不受影响；升级卸载不显示该页也不清理。静默卸载默认保留，可用 `msiexec /x {产品代码} REMOVE_RESOURCES=1 REMOVE_USER_CONFIG=1` 显式开启。
+主动完整卸载时提供「卸载选项」页，可分别勾选删除当前用户的资源缓存（`%LOCALAPPDATA%/com.luffy.scan-station`）或用户配置与上传历史（`%APPDATA%/com.luffy.scan-station`），**默认均保留**。录像目录及其他 Windows 用户的数据不受影响；升级卸载不显示该页也不清理。静默卸载默认保留，可用 `msiexec /x {产品代码} REMOVE_RESOURCES=1 REMOVE_USER_CONFIG=1` 显式开启。
 
 Windows 资源映射：
 
@@ -355,10 +355,10 @@ pnpm tauri build
 Linux 打包目标为 DEB 与 AppImage。deb 安装后如需登录自启，可使用项目提供的 user service 模板：
 
 ```bash
-cp scripts/luffy-workstation.service ~/.config/systemd/user/
+cp scripts/scan-station.service ~/.config/systemd/user/
 # 按实际安装路径修改 ExecStart（AppImage 场景尤其要改）
 systemctl --user daemon-reload
-systemctl --user enable --now luffy-workstation.service
+systemctl --user enable --now scan-station.service
 ```
 
 这里使用 user service 而非 system service，因为摄像头与音频设备依赖用户图形会话。

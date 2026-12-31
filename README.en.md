@@ -1,4 +1,4 @@
-# Luffy Workstation
+# Scan Station
 
 [简体中文](./README.md) · **English**
 
@@ -137,7 +137,7 @@ A failed self-check leaves the initialization overlay open with an error and off
 Each channel writes to a separate directory, rotating to a new fMP4 file every 30 minutes:
 
 ```text
-Videos/LuffyWorkstation/recordings/recording-<channelId>-<timestamp>/
+Videos/ScanStation/recordings/recording-<channelId>-<timestamp>/
 ├─ segment-0001.mp4
 ├─ segment-0002.mp4
 └─ ...
@@ -290,7 +290,7 @@ Important notes:
 
 ## Configuration
 
-Configuration is persisted in `config.json` under the application configuration directory:
+Configuration is persisted in `config.json` under the application configuration directory. On the first launch after upgrading from the legacy version, the old configuration directory is moved as a whole to the new application-identifier directory, including `config.json`, `device_id`, and `uploads.sqlite3`. Existing files are never overwritten, and existing recordings are not moved.
 
 | Field | Default | Description |
 | --- | --- | --- |
@@ -322,7 +322,7 @@ Monitor parameters (model path, confidence, and IoU) and advanced upload setting
 
 ## Runtime Logs
 
-Rust uses `tracing` for both console and file output. Log files are stored in the application log directory (typically `%APPDATA%/com.luffy.luffy-workstation/logs` on Windows) and named `workstation-YYYY-MM-DD-NNN.log`. The date rotates daily, the sequence number increments when a file reaches 10 MiB, and every application restart creates a new sequence number to prevent multiple processes from appending to the same file.
+Rust uses `tracing` for both console and file output. Log files are stored in the application log directory (typically `%APPDATA%/com.luffy.scan-station/logs` on Windows) and named `scan-station-YYYY-MM-DD-NNN.log`. The date rotates daily, the sequence number increments when a file reaches 10 MiB, and every application restart creates a new sequence number to prevent multiple processes from appending to the same file.
 
 The top-bar **Runtime Logs** drawer incrementally reads the current process's in-memory cache through `get_logs(after)`, displaying millisecond timestamps, levels, modules, and messages. It caches up to 500 entries, refreshes once per second while open, and stops polling when closed. Historical files are written to disk but are not read directly by the frontend.
 
@@ -334,11 +334,11 @@ The top-bar **Runtime Logs** drawer incrementally reads the current process's in
 pnpm tauri build
 ```
 
-`bundle.targets` is fixed to `msi`. The installer uses the custom WiX template `src-tauri/wix/main.wxs` with `wix/images/banner.bmp` and `dialog.bmp`. Its language is `zh-CN`; the executable has the Chinese name `视觉检测工作台.exe`, while the installation directory remains the English `Luffy Workstation` to avoid runtime-library compatibility issues with non-ASCII paths.
+`bundle.targets` is fixed to `msi`. The installer uses the custom WiX template `src-tauri/wix/main.wxs` with `wix/images/banner.bmp` and `dialog.bmp`. Its language is `zh-CN`; the executable has the Chinese name `视觉检测工作台.exe`, while the installation directory remains the English `Scan Station` to avoid runtime-library compatibility issues with non-ASCII paths.
 
 The **Select Additional Tasks** page lets users choose a **desktop shortcut** and **start after login** (HKCU `Run` key). Both are selected by default. Silent/passive installation uses these defaults, and uninstall removes the selected components. The completion page retains the launch-application checkbox. A fixed upgrade code prevents duplicate entries during upgrades.
 
-A full interactive uninstall offers separate options to remove the current user's resource cache (`%LOCALAPPDATA%/com.luffy.luffy-workstation`) or user configuration and upload history (`%APPDATA%/com.luffy.luffy-workstation`). **Both are preserved by default.** Recordings and other Windows users' data are unaffected. Upgrade uninstalls neither show this page nor clean these directories. Silent uninstall also preserves them by default; use `msiexec /x {product code} REMOVE_RESOURCES=1 REMOVE_USER_CONFIG=1` to opt in explicitly.
+A full interactive uninstall offers separate options to remove the current user's resource cache (`%LOCALAPPDATA%/com.luffy.scan-station`) or user configuration and upload history (`%APPDATA%/com.luffy.scan-station`). **Both are preserved by default.** Recordings and other Windows users' data are unaffected. Upgrade uninstalls neither show this page nor clean these directories. Silent uninstall also preserves them by default; use `msiexec /x {product code} REMOVE_RESOURCES=1 REMOVE_USER_CONFIG=1` to opt in explicitly.
 
 Windows resource mappings:
 
@@ -355,10 +355,10 @@ pnpm tauri build
 Linux packaging targets DEB and AppImage. To start the application after login when installed from a DEB, use the included user-service template:
 
 ```bash
-cp scripts/luffy-workstation.service ~/.config/systemd/user/
+cp scripts/scan-station.service ~/.config/systemd/user/
 # Adjust ExecStart for the actual installation path, especially for AppImage
 systemctl --user daemon-reload
-systemctl --user enable --now luffy-workstation.service
+systemctl --user enable --now scan-station.service
 ```
 
 This is a user service rather than a system service because cameras and audio devices depend on the user's graphical session.

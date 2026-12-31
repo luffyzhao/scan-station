@@ -11,7 +11,7 @@
     "opener:default",
     {
       "identifier": "opener:allow-open-path",
-      "allow": [{ "path": "$VIDEO/LuffyWorkstation/**" }]
+      "allow": [{ "path": "$VIDEO/ScanStation/**" }]
     }
   ]
 }

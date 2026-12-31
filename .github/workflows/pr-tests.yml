@@ -16,7 +16,7 @@ jobs:
     name: Check for file changes
     runs-on: ubuntu-latest
     outputs:
-      has_changes: ${{ steps.diff.outputs.has_changes }}
+      has_frontend_changes: ${{ steps.diff.outputs.has_frontend_changes }}
       has_rust_changes: ${{ steps.diff.outputs.has_rust_changes }}
     steps:
       - name: Check out repository
@@ -30,10 +30,10 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          if git diff --quiet "$BASE_SHA" "$HEAD_SHA"; then
-            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+          if git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- src; then
+            echo "has_frontend_changes=false" >> "$GITHUB_OUTPUT"
           else
-            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+            echo "has_frontend_changes=true" >> "$GITHUB_OUTPUT"
           fi
 
           if git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- src-tauri/src; then
@@ -45,7 +45,7 @@ jobs:
   frontend:
     name: Frontend typecheck and build
     needs: changes
-    if: needs.changes.outputs.has_changes == 'true'
+    if: needs.changes.outputs.has_frontend_changes == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

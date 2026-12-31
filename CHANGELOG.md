@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.1](https://github.com/luffyzhao/scan-station/compare/v0.4.0...v0.4.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* pull_request 触发器规则更新 ([8a8041d](https://github.com/luffyzhao/scan-station/commit/8a8041d2552baf482f40f80a9db05a9f78c8adc6))
+* 发布 0.4.0 补丁版本 ([17d551a](https://github.com/luffyzhao/scan-station/commit/17d551ac97771b03c54e6d75c539dbe3da8c5572))
+* 发布 0.4.0 补丁版本 ([092441f](https://github.com/luffyzhao/scan-station/commit/092441fadd0b5cbaa29ce73da5adc33e07956080))
+
 ## [0.4.0](https://github.com/luffyzhao/scan-station/compare/v0.3.0...v0.4.0) (2026-12-31)
 
 

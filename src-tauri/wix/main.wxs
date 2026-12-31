@@ -39,7 +39,8 @@
             UpgradeCode="{{upgrade_code}}"
             Language="!(loc.TauriLanguage)"
             Manufacturer="{{manufacturer}}"
-            Version="{{version}}">
+            Version="{{version}}"
+            Codepage="65001">
 
         <Package Id="*"
                  Keywords="Installer"

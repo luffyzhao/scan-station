@@ -85,6 +85,12 @@ function nextPatchVersion(version) {
   return `${major}.${minor}.${patch + 1}`;
 }
 
+function commitTypeForVersions(currentVersion, targetVersion) {
+  const current = parseSemver(currentVersion);
+  const target = parseSemver(targetVersion);
+  return current[0] !== target[0] || current[1] !== target[1] ? "feat" : "fix";
+}
+
 function updateJson(relativePath, update) {
   const original = readBase(relativePath);
   const data = JSON.parse(original);
@@ -184,6 +190,7 @@ try {
   const currentVersion = packageJson.version;
   const targetVersion = (requestedVersion ?? nextPatchVersion(currentVersion)).replace(/^v/, "");
   parseSemver(targetVersion);
+  const commitType = commitTypeForVersions(currentVersion, targetVersion);
   if (targetVersion === currentVersion) fail(`origin/main 已是 ${currentVersion}，无需重复发版。`);
 
   const branchName = `ci/release-${targetVersion}`;
@@ -208,7 +215,7 @@ try {
   git(
     "commit",
     "-m",
-    `chore(release): v${targetVersion}`,
+    `${commitType}: 发布 ${targetVersion} 版本`,
     "-m",
     "Co-Authored-By: Luffy Zhao <luffyzhao@vip.126.com>",
   );
@@ -230,7 +237,7 @@ try {
     "--head",
     branchName,
     "--title",
-    `chore(release): v${targetVersion}`,
+    `chore(main):release ${targetVersion}`,
     "--body",
     pullRequestBody,
   );

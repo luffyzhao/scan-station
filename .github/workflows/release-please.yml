@@ -50,7 +50,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: models
-          key: ${{ runner.os }}-models-v1
+          key: ${{ runner.os }}-models-v2
 
       # models/ is intentionally not committed. The archive must contain either
       # models/ at its root or the contents of models/ directly.
@@ -105,6 +105,12 @@ jobs:
             echo "::error title=Invalid model archive::The archive must contain models/barcode-yolo-1280.onnx and models/sherpa-onnx-vits-zh-ll/model.onnx."
             exit 1
           fi
+
+      # WSL can preserve Windows download metadata as regular files whose names
+      # contain a colon. WiX treats the colon as an alternate data stream on Windows.
+      - name: Remove Zone.Identifier metadata
+        shell: bash
+        run: find models -type f -name '*:Zone.Identifier' -print -delete
 
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'

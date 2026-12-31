@@ -208,7 +208,7 @@ try {
   git(
     "commit",
     "-m",
-    `chore(release): v${targetVersion}`,
+    `fix: 发布 ${targetVersion} 补丁版本`,
     "-m",
     "Co-Authored-By: Luffy Zhao <luffyzhao@vip.126.com>",
   );

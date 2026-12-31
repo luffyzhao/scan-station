@@ -1,26 +1,19 @@
 #!/usr/bin/env node
 
 import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const versionFiles = [
-  "package.json",
-  "package-lock.json",
-  "src-tauri/Cargo.toml",
-  "src-tauri/Cargo.lock",
-  "src-tauri/tauri.conf.json",
-  ".release-please-manifest.json",
-];
 
 const usage = `用法：
   pnpm release                 # 最新 main 版本的 patch 号 +1
-  pnpm release -- 0.5.0        # 指定版本
+  pnpm release -- 0.5.0        # 指定预期版本
 
-脚本会基于最新 origin/main 创建 ci/release-X.Y.Z 分支，更新 6 个文件中的
-7 处项目版本，然后提交、推送分支并创建目标为 main 的 Pull Request。
+脚本会基于最新 origin/main 创建 ci/release-X.Y.Z 分支，提交一个
+fix: 或 feat: 空提交，推送分支并创建目标为 main 的普通 Pull Request。
+合并该 PR 后运行 Version and Release，让 Release Please 创建正式 Release PR；
+合并 Release PR 后再次运行工作流，创建 Release 并触发构建。
 执行前需要干净的 Git 工作区，以及已登录的 GitHub CLI（gh）。`;
 
 function fail(message) {
@@ -91,90 +84,6 @@ function commitTypeForVersions(currentVersion, targetVersion) {
   return current[0] !== target[0] || current[1] !== target[1] ? "feat" : "fix";
 }
 
-function updateJson(relativePath, update) {
-  const original = readBase(relativePath);
-  const data = JSON.parse(original);
-  const previousVersions = update(data);
-  const eol = original.includes("\r\n") ? "\r\n" : "\n";
-  const updated = `${JSON.stringify(data, null, 2).replaceAll("\n", eol)}${eol}`;
-  return { relativePath, previousVersions, updated };
-}
-
-function updateCargoToml(targetVersion) {
-  const relativePath = "src-tauri/Cargo.toml";
-  const original = readBase(relativePath);
-  const packageSection = original.match(/^\[package\][ \t]*\r?$([\s\S]*?)(?=^\[|$(?![\s\S]))/m);
-  const versionMatch = packageSection?.[0].match(/^version[ \t]*=[ \t]*"([^"]+)"[ \t]*\r?$/m);
-  if (!versionMatch) fail(`${relativePath} 中找不到 [package] 的 version。`);
-
-  const updated = original.replace(versionMatch[0], versionMatch[0].replace(versionMatch[1], targetVersion));
-  return { relativePath, previousVersions: [versionMatch[1]], updated };
-}
-
-function updateCargoLock(targetVersion) {
-  const relativePath = "src-tauri/Cargo.lock";
-  const original = readBase(relativePath);
-  const packageBlocks = original.split(/(?=^\[\[package\]\][ \t]*\r?$)/m);
-  const matchingBlocks = packageBlocks.filter((block) => /^name[ \t]*=[ \t]*"scan-station"[ \t]*\r?$/m.test(block));
-  if (matchingBlocks.length !== 1) {
-    fail(`${relativePath} 中应有且仅有一个 scan-station 包，实际找到 ${matchingBlocks.length} 个。`);
-  }
-
-  const block = matchingBlocks[0];
-  const versionMatch = block.match(/^version[ \t]*=[ \t]*"([^"]+)"[ \t]*\r?$/m);
-  if (!versionMatch) fail(`${relativePath} 的 scan-station 包中找不到 version。`);
-
-  const updatedBlock = block.replace(versionMatch[0], versionMatch[0].replace(versionMatch[1], targetVersion));
-  return {
-    relativePath,
-    previousVersions: [versionMatch[1]],
-    updated: original.replace(block, updatedBlock),
-  };
-}
-
-function collectChanges(currentVersion, targetVersion) {
-  const changes = [
-    updateJson("package.json", (data) => {
-      if (typeof data.version !== "string") fail("package.json 中找不到 version。");
-      const previous = data.version;
-      data.version = targetVersion;
-      return [previous];
-    }),
-    updateJson("package-lock.json", (data) => {
-      if (typeof data.version !== "string" || typeof data.packages?.[""]?.version !== "string") {
-        fail("package-lock.json 中找不到根项目的两处 version。");
-      }
-      const previousVersions = [data.version, data.packages[""].version];
-      data.version = targetVersion;
-      data.packages[""].version = targetVersion;
-      return previousVersions;
-    }),
-    updateCargoToml(targetVersion),
-    updateCargoLock(targetVersion),
-    updateJson("src-tauri/tauri.conf.json", (data) => {
-      if (typeof data.version !== "string") fail("src-tauri/tauri.conf.json 中找不到 version。");
-      const previous = data.version;
-      data.version = targetVersion;
-      return [previous];
-    }),
-    updateJson(".release-please-manifest.json", (data) => {
-      if (typeof data["."] !== "string") fail('.release-please-manifest.json 中找不到 "." 版本。');
-      const previous = data["."];
-      data["."] = targetVersion;
-      return [previous];
-    }),
-  ];
-
-  const currentVersions = changes.flatMap((change) => change.previousVersions);
-  if (!currentVersions.every((version) => version === currentVersion)) {
-    const details = changes.flatMap((change) =>
-      change.previousVersions.map((version) => `  ${change.relativePath}: ${version}`),
-    );
-    fail(`origin/main 的现有版本不一致，请先检查：\n${details.join("\n")}`);
-  }
-  return changes;
-}
-
 const requestedVersion = parseArguments(process.argv.slice(2));
 
 try {
@@ -199,21 +108,15 @@ try {
     fail(`远程分支 ${branchName} 已存在。`);
   }
 
-  const changes = collectChanges(currentVersion, targetVersion);
   console.log(`基线：origin/main（${currentVersion}）`);
-  console.log(`目标版本：${targetVersion}`);
+  console.log(`预期版本：${targetVersion}（最终版本由 Release Please 根据提交计算）`);
   console.log(`发版分支：${branchName}`);
+  console.log(`提交类型：${commitType}`);
 
   git("switch", "-c", branchName, "origin/main");
-  for (const change of changes) {
-    writeFileSync(path.join(rootDir, change.relativePath), change.updated);
-  }
-  console.log(`已更新 6 个文件中的 ${changes.flatMap((change) => change.previousVersions).length} 处版本。`);
-
-  git("add", "--", ...versionFiles);
-  git("diff", "--cached", "--check");
   git(
     "commit",
+    "--allow-empty",
     "-m",
     `${commitType}: 发布 ${targetVersion} 版本`,
     "-m",
@@ -221,28 +124,13 @@ try {
   );
   git("push", "--set-upstream", "origin", branchName);
 
-  const pullRequestBody = [
-    "## 发版内容",
-    "",
-    "- 基于最新 `origin/main` 创建。",
-    `- 将 6 个文件中的 7 处项目版本从 \`${currentVersion}\` 更新为 \`${targetVersion}\`。`,
-    "",
-    "Generated with [Luffy Zhao](https://github.com/luffyzhao)",
-  ].join("\n");
-  const pullRequestUrl = gh(
-    "pr",
-    "create",
-    "--base",
-    "main",
-    "--head",
-    branchName,
-    "--title",
-    `chore(main):release ${targetVersion}`,
-    "--body",
-    pullRequestBody,
-  );
+  const pullRequestUrl = gh("pr", "create", "--base", "main", "--head", branchName, "--fill");
 
-  console.log(`\n发版提交已推送，Pull Request 已创建：\n${pullRequestUrl}`);
+  console.log(`\n发版触发提交已推送，普通 Pull Request 已创建：\n${pullRequestUrl}`);
+  console.log(`\n后续步骤：
+1. 合并上述 PR，然后运行 Version and Release。
+2. 检查并合并 Release Please 创建的 Release PR。
+3. 再次运行 Version and Release，创建 Release 并触发构建。`);
 } catch (error) {
   fail(`执行失败，请检查当前分支、git status 和远程分支后处理。\n${error.message}`);
 }
